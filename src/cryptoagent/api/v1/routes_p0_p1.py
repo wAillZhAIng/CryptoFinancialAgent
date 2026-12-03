@@ -1,0 +1,735 @@
+"""P0/P1 Commercial APIs: TRC-20 Deposits, Telegram Alerts, Real PnL, Subscriptions, Admin Ops."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, EmailStr, Field
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from cryptoagent.api.deps import (
+    AppContainer,
+    get_client_ip,
+    get_container,
+    get_current_user,
+    get_db,
+    require_admin,
+)
+from cryptoagent.models.tables import (
+    BotInstance,
+    CreditAccount,
+    DepositOrder,
+    LedgerEntry,
+    RebateAccount,
+    SubscriptionOrder,
+    SupportTicket,
+    UnmatchedChainTx,
+    User,
+)
+from cryptoagent.modules.billing.service import BillingError, InsufficientCreditsError
+from cryptoagent.modules.billing.subscriptions import (
+    PLAN_CATALOG,
+    subscribe_plan_with_credits,
+)
+from cryptoagent.modules.billing.trial_balance import compute_trial_balance
+from cryptoagent.modules.deposits.service import (
+    ChainTrc20Transfer,
+    DepositError,
+    admin_resolve_unmatched_tx,
+    create_deposit_order,
+    fetch_trongrid_usdt_transfers,
+    process_trc20_transfers,
+    submit_deposit_appeal,
+)
+from cryptoagent.modules.iam.service import record_audit_log
+from cryptoagent.modules.notifications.service import DEFAULT_ALERT_PREFS, send_telegram_message
+from cryptoagent.modules.portfolio.service import compute_user_portfolio
+
+router = APIRouter(tags=["p0-p1-commercial"])
+
+
+# ==================== Schemas ====================
+
+
+class CreateDepositOrderReq(BaseModel):
+    requested_amount: Decimal = Field(ge=Decimal("1"), le=Decimal("100000"))
+
+
+class DepositAppealReq(BaseModel):
+    tx_hash: str = Field(min_length=10, max_length=128)
+
+
+class NotificationSettingsReq(BaseModel):
+    telegram_chat_id: str | None = Field(default=None, max_length=64)
+    alert_prefs: dict[str, bool] = Field(default_factory=lambda: dict(DEFAULT_ALERT_PREFS))
+
+
+class SubscribePlanReq(BaseModel):
+    plan_tier: str = Field(pattern="^(pro|vip)$")
+    billing_cycle: str = Field(default="monthly", pattern="^(monthly|yearly)$")
+
+
+class AdminUserStatusReq(BaseModel):
+    status: str = Field(pattern="^(active|suspended)$")
+
+
+class AdminUserPlanReq(BaseModel):
+    plan_tier: str = Field(pattern="^(free|pro|vip)$")
+
+
+class AdminResolveUnmatchedReq(BaseModel):
+    user_email: EmailStr
+
+
+class AdminSimulateChainTxReq(BaseModel):
+    amount: Decimal = Field(gt=0)
+    from_address: str = "TTestSenderWallet111111111111111111"
+    tx_hash: str | None = None
+    fake_contract: bool = False
+
+
+class CreateSupportTicketReq(BaseModel):
+    category: str = Field(default="general", pattern="^(general|deposit|api_key|trading|billing)$")
+    subject: str = Field(min_length=2, max_length=160)
+    message: str = Field(min_length=4, max_length=4000)
+
+
+class AdminReplyTicketReq(BaseModel):
+    admin_reply: str = Field(min_length=2, max_length=4000)
+    status: str = Field(default="resolved", pattern="^(open|in_progress|resolved|closed)$")
+
+
+# ==================== 1. TRC-20 Auto-Deposits ====================
+
+
+@router.get("/deposits/config")
+async def get_deposit_config(
+    _user: User = Depends(get_current_user),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    s = container.settings
+    return {
+        "tron_network": s.tron_network,
+        "receiver_address": s.tron_receiver_address,
+        "contract_address": s.active_tron_usdt_contract,
+        "ttl_minutes": s.deposit_order_ttl_minutes,
+        "public_egress_ip": s.public_egress_ip,
+        "simulate_allowed": s.app_env != "production",
+    }
+
+
+@router.post("/deposits/orders", status_code=201)
+async def create_deposit_order_route(
+    body: CreateDepositOrderReq,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    ip = get_client_ip(request) or str(user.id)
+    await container.rate_limiter.check(
+        f"deposit:{user.id}:{ip}", max_requests=10, window_seconds=60
+    )
+    try:
+        order = await create_deposit_order(
+            db, user=user, requested_amount=body.requested_amount, settings=container.settings
+        )
+    except DepositError as err:
+        raise HTTPException(
+            status_code=err.status_code,
+            detail={"code": err.code, "message": err.message},
+        ) from err
+    return _serialize_deposit(order)
+
+
+@router.get("/deposits/orders")
+async def list_deposit_orders_route(
+    limit: int = 30,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    stmt = (
+        select(DepositOrder)
+        .where(DepositOrder.user_id == user.id)
+        .order_by(DepositOrder.created_at.desc())
+        .limit(min(limit, 100))
+    )
+    rows = list((await db.execute(stmt)).scalars().all())
+    return [_serialize_deposit(r) for r in rows]
+
+
+@router.post("/deposits/orders/{order_id}/appeal")
+async def appeal_deposit_order_route(
+    order_id: uuid.UUID,
+    body: DepositAppealReq,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        order = await submit_deposit_appeal(db, user=user, order_id=order_id, tx_hash=body.tx_hash)
+    except DepositError as err:
+        raise HTTPException(
+            status_code=err.status_code,
+            detail={"code": err.code, "message": err.message},
+        ) from err
+    return _serialize_deposit(order)
+
+
+@router.post("/deposits/poll")
+async def trigger_deposit_poll(
+    _user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    transfers = await fetch_trongrid_usdt_transfers(container.settings)
+    summary = await process_trc20_transfers(db, settings=container.settings, transfers=transfers)
+    return {
+        "network": summary.network,
+        "fetched_txs": summary.fetched_txs,
+        "matched_orders": summary.matched_orders,
+        "unmatched_logged": summary.unmatched_logged,
+    }
+
+
+def _serialize_deposit(order: DepositOrder) -> dict[str, Any]:
+    return {
+        "id": str(order.id),
+        "network": order.network,
+        "contract_address": order.contract_address,
+        "receiver_address": order.receiver_address,
+        "requested_amount": str(order.requested_amount),
+        "pay_amount": str(order.pay_amount),
+        "status": order.status,
+        "tx_hash": order.tx_hash,
+        "from_address": order.from_address,
+        "submitted_tx_hash": order.submitted_tx_hash,
+        "expires_at": order.expires_at.isoformat(),
+        "paid_at": order.paid_at.isoformat() if order.paid_at else None,
+        "created_at": order.created_at.isoformat(),
+    }
+
+
+# ==================== 2. Telegram Notifications ====================
+
+
+@router.get("/notifications/settings")
+async def get_notification_settings(
+    user: User = Depends(get_current_user),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    return {
+        "telegram_chat_id": user.telegram_chat_id or "",
+        "alert_prefs": {**DEFAULT_ALERT_PREFS, **(user.alert_prefs_json or {})},
+        "bot_configured": bool(container.settings.telegram_bot_token.strip()),
+    }
+
+
+@router.put("/notifications/settings")
+async def update_notification_settings(
+    body: NotificationSettingsReq,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    user.telegram_chat_id = (body.telegram_chat_id or "").strip() or None
+    user.alert_prefs_json = {**DEFAULT_ALERT_PREFS, **body.alert_prefs}
+    await db.commit()
+    return {
+        "telegram_chat_id": user.telegram_chat_id or "",
+        "alert_prefs": user.alert_prefs_json,
+    }
+
+
+@router.post("/notifications/test")
+async def test_notification(
+    user: User = Depends(get_current_user),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    sent = await send_telegram_message(
+        bot_token=container.settings.telegram_bot_token,
+        chat_id=user.telegram_chat_id or "",
+        text=f"🔔 CryptoAgent Test Alert for {user.email}: Telegram push is connected!",
+    )
+    return {
+        "sent": sent,
+        "bot_configured": bool(container.settings.telegram_bot_token.strip()),
+    }
+
+
+# ==================== 3. Real Fill-Derived Portfolio PnL ====================
+
+
+@router.get("/portfolio/summary")
+async def get_portfolio_summary(
+    mode: str | None = None,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    clean_mode = mode if mode in ("paper", "testnet", "live") else None
+    summary = await compute_user_portfolio(
+        db, user_id=user.id, market_hub=container.market_hub, mode=clean_mode
+    )
+    return {
+        "mode": clean_mode or "all",
+        "realized_pnl_usd": str(summary.realized_pnl_usd),
+        "unrealized_pnl_usd": str(summary.unrealized_pnl_usd),
+        "total_pnl_usd": str(summary.total_pnl_usd),
+        "total_volume_usd": str(summary.total_volume_usd),
+        "total_exchange_fees_usd": str(summary.total_exchange_fees_usd),
+        "total_platform_fees_usd": str(summary.total_platform_fees_usd),
+        "total_fills": summary.total_fills,
+        "win_rate_pct": str(summary.win_rate_pct),
+        "equity_curve": summary.equity_curve,
+    }
+
+
+# ==================== 4. Self-Serve Subscriptions ====================
+
+
+@router.get("/billing/plans")
+async def list_subscription_plans() -> list[dict[str, Any]]:
+    return [
+        {
+            "plan_tier": opt.plan_tier,
+            "monthly_credits": str(opt.monthly_credits),
+            "yearly_credits": str(opt.yearly_credits),
+            "commission_bps": str(opt.commission_bps),
+            "max_active_bots": opt.max_active_bots,
+            "max_llm_calls_day": opt.max_llm_calls_day,
+        }
+        for opt in PLAN_CATALOG.values()
+    ]
+
+
+@router.post("/billing/subscribe", status_code=201)
+async def subscribe_plan_route(
+    body: SubscribePlanReq,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        sub = await subscribe_plan_with_credits(
+            db,
+            user=user,
+            plan_tier=body.plan_tier,
+            billing_cycle=body.billing_cycle,
+            ip_addr=get_client_ip(request),
+        )
+    except (BillingError, InsufficientCreditsError) as err:
+        raise HTTPException(
+            status_code=err.status_code,
+            detail={"code": err.code, "message": err.message},
+        ) from err
+    return {
+        "id": str(sub.id),
+        "plan_tier": sub.plan_tier,
+        "billing_cycle": sub.billing_cycle,
+        "price_credits": str(sub.price_credits),
+        "starts_at": sub.starts_at.isoformat(),
+        "expires_at": sub.expires_at.isoformat(),
+    }
+
+
+# ==================== 5. Full Admin Commercial Ops ====================
+
+
+@router.get("/admin/overview")
+async def admin_overview(
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    total_users = (await db.scalar(select(func.count()).select_from(User))) or 0
+    active_bots = (
+        await db.scalar(
+            select(func.count())
+            .select_from(BotInstance)
+            .where(BotInstance.state.in_(["running", "reduce_only"]))
+        )
+        or 0
+    )
+    total_topup = (
+        await db.scalar(
+            select(func.coalesce(func.sum(LedgerEntry.amount), 0)).where(
+                LedgerEntry.entry_type == "TOPUP"
+            )
+        )
+        or Decimal("0")
+    )
+    total_fees_captured = (
+        await db.scalar(
+            select(func.coalesce(func.sum(LedgerEntry.amount), 0)).where(
+                LedgerEntry.entry_type == "CAPTURE"
+            )
+        )
+        or Decimal("0")
+    )
+    total_sub_rev = (
+        await db.scalar(
+            select(func.coalesce(func.sum(SubscriptionOrder.price_credits), 0))
+        )
+        or Decimal("0")
+    )
+    pending_deposits = (
+        await db.scalar(
+            select(func.count())
+            .select_from(DepositOrder)
+            .where(DepositOrder.status.in_(["pending", "manual_review"]))
+        )
+        or 0
+    )
+    unmatched_txs = (
+        await db.scalar(
+            select(func.count())
+            .select_from(UnmatchedChainTx)
+            .where(UnmatchedChainTx.resolved_at.is_(None))
+        )
+        or 0
+    )
+    return {
+        "total_users": int(total_users),
+        "active_bots": int(active_bots),
+        "total_topup_credits": str(Decimal(str(total_topup))),
+        "total_platform_fees_captured": str(Decimal(str(total_fees_captured))),
+        "total_subscription_credits": str(Decimal(str(total_sub_rev))),
+        "pending_deposits": int(pending_deposits),
+        "unresolved_unmatched_txs": int(unmatched_txs),
+    }
+
+
+@router.get("/admin/users/detail")
+async def admin_users_detail(
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    users = list((await db.execute(select(User).order_by(User.created_at.desc()))).scalars().all())
+    credits = {
+        c.user_id: c for c in (await db.execute(select(CreditAccount))).scalars().all()
+    }
+    rebates = {
+        r.user_id: r for r in (await db.execute(select(RebateAccount))).scalars().all()
+    }
+    bot_counts_rows = (
+        await db.execute(
+            select(BotInstance.user_id, func.count())
+            .where(BotInstance.state.in_(["running", "reduce_only"]))
+            .group_by(BotInstance.user_id)
+        )
+    ).all()
+    bot_counts = {uid: int(cnt) for uid, cnt in bot_counts_rows}
+
+    result: list[dict[str, Any]] = []
+    for u in users:
+        ca = credits.get(u.id)
+        ra = rebates.get(u.id)
+        result.append(
+            {
+                "id": str(u.id),
+                "email": u.email,
+                "role": u.role,
+                "plan_tier": u.plan_tier,
+                "status": u.status,
+                "email_verified": u.email_verified,
+                "is_2fa_enabled": u.is_2fa_enabled,
+                "referral_code": u.referral_code,
+                "available_credits": str(ca.available_balance if ca else Decimal("0")),
+                "frozen_credits": str(ca.frozen_balance if ca else Decimal("0")),
+                "rebate_transferable": str(ra.transferable_balance if ra else Decimal("0")),
+                "active_bots": bot_counts.get(u.id, 0),
+                "created_at": u.created_at.isoformat(),
+            }
+        )
+    return result
+
+
+@router.post("/admin/users/{user_id}/status")
+async def admin_set_user_status(
+    user_id: uuid.UUID,
+    body: AdminUserStatusReq,
+    request: Request,
+    admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, str]:
+    target = await db.scalar(select(User).where(User.id == user_id))
+    if target is None:
+        raise HTTPException(
+            status_code=404, detail={"code": "user_not_found", "message": "Not found"}
+        )
+    if target.id == admin.id and body.status == "suspended":
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "cannot_suspend_self", "message": "Cannot suspend self"},
+        )
+    target.status = body.status
+    await record_audit_log(
+        db,
+        user_id=admin.id,
+        action="admin_set_user_status",
+        resource=f"user:{target.id}",
+        ip_addr=get_client_ip(request),
+        metadata={"status": body.status},
+    )
+    await db.commit()
+    return {"user_id": str(target.id), "status": target.status}
+
+
+@router.post("/admin/users/{user_id}/plan")
+async def admin_set_user_plan(
+    user_id: uuid.UUID,
+    body: AdminUserPlanReq,
+    request: Request,
+    admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, str]:
+    target = await db.scalar(select(User).where(User.id == user_id))
+    if target is None:
+        raise HTTPException(
+            status_code=404, detail={"code": "user_not_found", "message": "Not found"}
+        )
+    target.plan_tier = body.plan_tier
+    await record_audit_log(
+        db,
+        user_id=admin.id,
+        action="admin_set_user_plan",
+        resource=f"user:{target.id}",
+        ip_addr=get_client_ip(request),
+        metadata={"plan_tier": body.plan_tier},
+    )
+    await db.commit()
+    return {"user_id": str(target.id), "plan_tier": target.plan_tier}
+
+
+@router.get("/admin/deposits/unmatched")
+async def admin_list_unmatched_txs(
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    rows = list(
+        (
+            await db.execute(
+                select(UnmatchedChainTx).order_by(UnmatchedChainTx.id.desc()).limit(100)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return [
+        {
+            "id": r.id,
+            "network": r.network,
+            "tx_hash": r.tx_hash,
+            "from_address": r.from_address,
+            "to_address": r.to_address,
+            "amount": str(r.amount),
+            "block_ts": r.block_ts.isoformat(),
+            "resolved": r.resolved_at is not None,
+            "matched_user_id": str(r.matched_user_id) if r.matched_user_id else None,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/admin/deposits/unmatched/{tx_id}/resolve")
+async def admin_resolve_unmatched_route(
+    tx_id: int,
+    body: AdminResolveUnmatchedReq,
+    admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    try:
+        tx = await admin_resolve_unmatched_tx(
+            db,
+            admin=admin,
+            tx_id=tx_id,
+            user_email=body.user_email,
+            settings=container.settings,
+        )
+    except DepositError as err:
+        raise HTTPException(
+            status_code=err.status_code,
+            detail={"code": err.code, "message": err.message},
+        ) from err
+    return {"id": tx.id, "resolved": True, "matched_user_id": str(tx.matched_user_id)}
+
+
+@router.post("/admin/deposits/simulate-tx")
+async def admin_simulate_chain_tx(
+    body: AdminSimulateChainTxReq,
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    s = container.settings
+    if s.app_env == "production":
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "simulation_disabled", "message": "Disabled in production"},
+        )
+    contract = (
+        "TFakeScamUsdtContract00000000000000"
+        if body.fake_contract
+        else s.active_tron_usdt_contract
+    )
+    tx = ChainTrc20Transfer(
+        tx_hash=body.tx_hash or f"sim_trc20_{uuid.uuid4().hex}",
+        from_address=body.from_address,
+        to_address=s.tron_receiver_address,
+        contract_address=contract,
+        amount=body.amount,
+        block_ts=datetime.now(UTC),
+    )
+    summary = await process_trc20_transfers(db, settings=s, transfers=[tx])
+    return {
+        "tx_hash": tx.tx_hash,
+        "network": summary.network,
+        "matched_orders": summary.matched_orders,
+        "unmatched_logged": summary.unmatched_logged,
+    }
+
+
+# ==================== 6. Admin Financial Trial Balance ====================
+
+
+@router.get("/admin/finance/trial-balance")
+async def admin_finance_trial_balance(
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    tb = await compute_trial_balance(db)
+    return {
+        "is_balanced": tb.is_balanced,
+        "discrepancy": str(tb.discrepancy),
+        "total_topups": str(tb.total_topups),
+        "total_rebate_transfers": str(tb.total_rebate_transfers),
+        "total_inflow": str(tb.total_inflow),
+        "total_available_credits": str(tb.total_available_credits),
+        "total_frozen_credits": str(tb.total_frozen_credits),
+        "total_fees_captured": str(tb.total_fees_captured),
+        "total_subscription_burned": str(tb.total_subscription_burned),
+        "total_accounted": str(tb.total_accounted),
+        "rebate_lifetime_earned": str(tb.rebate_lifetime_earned),
+        "rebate_pool_transferable": str(tb.rebate_pool_transferable),
+        "rebate_discrepancy": str(tb.rebate_discrepancy),
+        "onchain_trc20_paid_total": str(tb.onchain_trc20_paid_total),
+        "unresolved_unmatched_total": str(tb.unresolved_unmatched_total),
+    }
+
+
+# ==================== 7. Customer Support Tickets ====================
+
+
+def _serialize_ticket(ticket: SupportTicket, email: str | None = None) -> dict[str, Any]:
+    return {
+        "id": str(ticket.id),
+        "user_id": str(ticket.user_id),
+        "user_email": email,
+        "category": ticket.category,
+        "subject": ticket.subject,
+        "message": ticket.message,
+        "status": ticket.status,
+        "admin_reply": ticket.admin_reply,
+        "created_at": ticket.created_at.isoformat(),
+        "updated_at": ticket.updated_at.isoformat(),
+    }
+
+
+@router.post("/support/tickets", status_code=201)
+async def create_support_ticket(
+    body: CreateSupportTicketReq,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    ticket = SupportTicket(
+        user_id=user.id,
+        category=body.category,
+        subject=body.subject.strip(),
+        message=body.message.strip(),
+        status="open",
+    )
+    db.add(ticket)
+    await db.flush()
+    await record_audit_log(
+        db,
+        user_id=user.id,
+        action="support_ticket_created",
+        resource=f"ticket:{ticket.id}",
+        ip_addr=get_client_ip(request),
+        metadata={"category": ticket.category, "subject": ticket.subject},
+    )
+    await db.commit()
+    await db.refresh(ticket)
+    return _serialize_ticket(ticket, user.email)
+
+
+@router.get("/support/tickets")
+async def list_my_support_tickets(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    rows = list(
+        (
+            await db.execute(
+                select(SupportTicket)
+                .where(SupportTicket.user_id == user.id)
+                .order_by(SupportTicket.created_at.desc())
+                .limit(50)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return [_serialize_ticket(t, user.email) for t in rows]
+
+
+@router.get("/admin/support/tickets")
+async def admin_list_support_tickets(
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    rows = (
+        await db.execute(
+            select(SupportTicket, User.email)
+            .join(User, SupportTicket.user_id == User.id)
+            .order_by(SupportTicket.created_at.desc())
+            .limit(100)
+        )
+    ).all()
+    return [_serialize_ticket(t, email) for t, email in rows]
+
+
+@router.post("/admin/support/tickets/{ticket_id}/reply")
+async def admin_reply_support_ticket(
+    ticket_id: uuid.UUID,
+    body: AdminReplyTicketReq,
+    request: Request,
+    admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    ticket = await db.scalar(select(SupportTicket).where(SupportTicket.id == ticket_id))
+    if ticket is None:
+        raise HTTPException(
+            status_code=404, detail={"code": "ticket_not_found", "message": "Ticket not found"}
+        )
+    ticket.admin_reply = body.admin_reply.strip()
+    ticket.status = body.status
+    ticket.replied_by_admin_id = admin.id
+    ticket.updated_at = datetime.now(UTC)
+    await record_audit_log(
+        db,
+        user_id=admin.id,
+        action="admin_replied_support_ticket",
+        resource=f"ticket:{ticket.id}",
+        ip_addr=get_client_ip(request),
+        metadata={"status": ticket.status},
+    )
+    await db.commit()
+    await db.refresh(ticket)
+    owner = await db.scalar(select(User.email).where(User.id == ticket.user_id))
+    return _serialize_ticket(ticket, owner)
