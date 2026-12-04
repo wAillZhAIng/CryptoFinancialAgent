@@ -20,7 +20,6 @@ from cryptoagent.modules.ai_brain.review import AiQuotaError, generate_daily_rev
 from cryptoagent.modules.backtest.engine import (
     BacktestConfig,
     execute_and_persist_backtest,
-    resample_candles,
 )
 from cryptoagent.modules.billing.service import get_fee_policy
 from cryptoagent.modules.strategy.base import STRATEGY_REGISTRY
@@ -44,7 +43,7 @@ async def run_backtest(
             },
         )
     policy = await get_fee_policy(db, user.plan_tier)
-    candles = container.market_hub.get_candles(body.symbol, limit=240)
+    lev = body.leverage if body.market_type == "perp" else 1
     cfg = BacktestConfig(
         strategy_name=body.strategy_name,
         symbol=body.symbol.upper(),
@@ -57,9 +56,15 @@ async def run_backtest(
         platform_fee_bps=policy.commission_bps,
         funding_rate_8h_bps=body.funding_rate_8h_bps,
         oos_ratio=body.oos_ratio,
+        leverage=lev,
+        lookback_days=body.lookback_days,
     )
     try:
-        candles = resample_candles(candles, body.timeframe)
+        candles = await container.market_hub.fetch_historical_candles(
+            body.symbol,
+            timeframe=body.timeframe,
+            lookback_days=body.lookback_days,
+        )
         run, output = await execute_and_persist_backtest(
             db, user=user, candles=candles, cfg=cfg
         )

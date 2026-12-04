@@ -77,6 +77,8 @@ class BacktestConfig:
     platform_fee_bps: Decimal = Decimal("10")  # User tier platform commission
     funding_rate_8h_bps: Decimal = Decimal("1")  # 0.01% per 8h for perp
     oos_ratio: float = 0.30  # Last 30% of bars evaluated out-of-sample
+    leverage: int = 1
+    lookback_days: int = 7
 
 
 @dataclass(frozen=True)
@@ -94,22 +96,33 @@ def _simulate_slice(
     strategy = get_strategy(cfg.strategy_name)
     params = dict(cfg.params or {"order_qty": "0.02"})
     try:
-        order_qty_cfg = Decimal(str(params.get("order_qty", "0.02")))
+        order_pct_equity = Decimal(str(params.get("order_pct_equity", 0) or 0))
     except Exception as exc:
-        raise ValueError("order_qty must be a valid number") from exc
-    if order_qty_cfg <= 0:
-        raise ValueError("order_qty must be positive")
+        raise ValueError("order_pct_equity must be a valid number") from exc
+    if order_pct_equity < 0 or order_pct_equity > 100:
+        raise ValueError("order_pct_equity must be between 0 and 100")
+    if order_pct_equity <= 0:
+        try:
+            order_qty_cfg = Decimal(str(params.get("order_qty", "0.02")))
+        except Exception as exc:
+            raise ValueError("order_qty must be a valid number") from exc
+        if order_qty_cfg <= 0:
+            raise ValueError("order_qty must be positive")
+    lev = max(1, int(cfg.leverage or 1)) if cfg.market_type == "perp" else 1
     bars_per_year, funding_interval_bars = _TIMEFRAME_BARS.get(cfg.timeframe, (35040.0, 32))
 
     cash = cfg.initial_capital
+    margin_used = Decimal("0")
     position_qty = Decimal("0")
     entry_price = Decimal("0")
     entry_time = 0
+    anchored_order_qty: Decimal | None = None
 
     total_exchange_fees = Decimal("0")
     total_platform_fees = Decimal("0")
     total_funding_fees = Decimal("0")
     skipped_buys_insufficient_cash = 0
+    liquidations = 0
 
     equity_curve: list[dict[str, Any]] = []
     trades: list[dict[str, Any]] = []
@@ -136,6 +149,22 @@ def _simulate_slice(
             cash -= funding
             total_funding_fees += funding
 
+        if order_pct_equity > 0 and bar.close > 0:
+            if position_qty <= 0 or anchored_order_qty is None:
+                cur_eq = (
+                    cash + margin_used + (bar.close - entry_price) * position_qty
+                    if cfg.market_type == "perp" and position_qty > 0
+                    else cash + position_qty * bar.close
+                )
+                target_notional = max(Decimal("0"), cur_eq) * (
+                    order_pct_equity / Decimal("100")
+                ) * Decimal(lev)
+                anchored_order_qty = max(
+                    Decimal("0.000001"),
+                    (target_notional / bar.close).quantize(Decimal("0.000001")),
+                )
+            params["order_qty"] = str(anchored_order_qty)
+
         signal = strategy.evaluate(
             price_history=closes,
             current_position_qty=position_qty,
@@ -149,9 +178,11 @@ def _simulate_slice(
             notional = signal.qty * fill_price
             ex_fee = notional * cfg.exchange_fee_bps / _BPS
             plat_fee = notional * cfg.platform_fee_bps / _BPS
-            total_cost = notional + ex_fee + plat_fee
+            req_margin = (notional / Decimal(lev)) if cfg.market_type == "perp" else notional
+            total_cost = req_margin + ex_fee + plat_fee
             if cash >= total_cost:
                 cash -= total_cost
+                margin_used += req_margin if cfg.market_type == "perp" else Decimal("0")
                 if position_qty <= 0:
                     entry_time = bar.time
                     entry_price = fill_price
@@ -176,11 +207,17 @@ def _simulate_slice(
             notional = sell_qty * fill_price
             ex_fee = notional * cfg.exchange_fee_bps / _BPS
             plat_fee = notional * cfg.platform_fee_bps / _BPS
-            cash += notional - ex_fee - plat_fee
+            gross_pnl = (fill_price - entry_price) * sell_qty
+            if cfg.market_type == "perp":
+                close_ratio = sell_qty / position_qty
+                released_margin = margin_used * close_ratio
+                margin_used -= released_margin
+                cash += released_margin + gross_pnl - ex_fee - plat_fee
+            else:
+                cash += notional - ex_fee - plat_fee
             total_exchange_fees += ex_fee
             total_platform_fees += plat_fee
 
-            gross_pnl = (fill_price - entry_price) * sell_qty
             roundtrip_fees = (
                 (entry_price * sell_qty * (cfg.exchange_fee_bps + cfg.platform_fee_bps) / _BPS)
                 + ex_fee
@@ -203,10 +240,28 @@ def _simulate_slice(
             position_qty -= sell_qty
             if position_qty <= 0:
                 position_qty = Decimal("0")
+                margin_used = Decimal("0")
                 entry_price = Decimal("0")
+                anchored_order_qty = None
                 params.pop("_runtime_entry_price", None)
 
-        equity = cash + position_qty * bar.close
+        if cfg.market_type == "perp":
+            equity = (
+                cash + margin_used + (bar.close - entry_price) * position_qty
+                if position_qty > 0
+                else cash
+            )
+            if position_qty > 0 and equity <= 0:
+                liquidations += 1
+                cash = Decimal("0")
+                margin_used = Decimal("0")
+                position_qty = Decimal("0")
+                entry_price = Decimal("0")
+                anchored_order_qty = None
+                params.pop("_runtime_entry_price", None)
+                equity = Decimal("0")
+        else:
+            equity = cash + position_qty * bar.close
         if equity > peak_equity:
             peak_equity = equity
         if peak_equity > 0:
@@ -262,6 +317,9 @@ def _simulate_slice(
         "funding_fees_usd": round(float(total_funding_fees), 4),
         "total_friction_usd": round(float(total_friction), 4),
         "skipped_buys_insufficient_cash": skipped_buys_insufficient_cash,
+        "leverage": lev,
+        "lookback_days": cfg.lookback_days,
+        "liquidations": liquidations,
     }
     return metrics, equity_curve, trades
 
@@ -305,6 +363,8 @@ async def execute_and_persist_backtest(
         params_json={
             **(cfg.params or {}),
             "initial_capital": str(cfg.initial_capital),
+            "leverage": max(1, int(cfg.leverage or 1)) if cfg.market_type == "perp" else 1,
+            "lookback_days": cfg.lookback_days,
             "exchange_fee_bps": str(cfg.exchange_fee_bps),
             "slippage_bps": str(cfg.slippage_bps),
             "platform_fee_bps": str(cfg.platform_fee_bps),

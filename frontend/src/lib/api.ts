@@ -631,6 +631,8 @@ export const api = {
     symbol: string;
     market_type: "spot" | "perp";
     timeframe?: string;
+    lookback_days?: number;
+    leverage?: number;
     initial_capital: string;
     params_json: Record<string, unknown>;
     exchange_fee_bps: string;

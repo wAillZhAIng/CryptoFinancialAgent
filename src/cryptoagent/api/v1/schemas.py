@@ -344,6 +344,8 @@ class BacktestRunRequest(BaseModel):
     symbol: str = "BTC/USDT"
     market_type: str = Field(default="spot", pattern="^(spot|perp)$")
     timeframe: str = "15m"
+    lookback_days: int = Field(default=7, ge=1, le=90)
+    leverage: int = Field(default=1, ge=1, le=20)
     initial_capital: Decimal = Field(default=Decimal("10000"), gt=0)
     params_json: dict[str, Any] = Field(default_factory=lambda: {"order_qty": "0.02"})
     exchange_fee_bps: Decimal = Field(default=Decimal("4"), ge=0)

@@ -194,6 +194,7 @@ class OrderReconciler:
                     exchange_order_id=order.exchange_order_id or "",
                     symbol=order.symbol,
                     is_testnet=account.is_testnet,
+                    market_type=bot.market_type,
                     creds=creds,
                 )
                 del creds

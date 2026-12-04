@@ -69,6 +69,10 @@ export function BacktestAiPage({
   const [symbol, setSymbol] = useState("BTC/USDT");
   const [marketType, setMarketType] = useState<"spot" | "perp">("spot");
   const [timeframe, setTimeframe] = useState<"15m" | "30m" | "1h">("15m");
+  const [lookbackDays, setLookbackDays] = useState<number>(7);
+  const [leverage, setLeverage] = useState<number>(3);
+  const [sizingMode, setSizingMode] = useState<"pct" | "qty">("pct");
+  const [orderPct, setOrderPct] = useState("25");
   const [initialCapital, setInitialCapital] = useState("10000");
   const [orderQty, setOrderQty] = useState("0.005");
   const [exFeeBps, setExFeeBps] = useState("4");
@@ -86,8 +90,9 @@ export function BacktestAiPage({
 
   async function handleRunBacktest(e: React.FormEvent) {
     e.preventDefault();
-    if (!(Number(orderQty) > 0) || !(Number(initialCapital) > 0)) {
-      onToast("Order quantity and initial capital must be positive numbers", "err");
+    const sizeVal = sizingMode === "pct" ? Number(orderPct) : Number(orderQty);
+    if (!(sizeVal > 0) || !(Number(initialCapital) > 0) || (sizingMode === "pct" && sizeVal > 100)) {
+      onToast("Invalid sizing or initial capital (pct must be 1-100%)", "err");
       return;
     }
     setRunningBt(true);
@@ -97,8 +102,13 @@ export function BacktestAiPage({
         symbol,
         market_type: marketType,
         timeframe,
+        lookback_days: lookbackDays,
+        leverage: marketType === "perp" ? leverage : 1,
         initial_capital: initialCapital,
-        params_json: { order_qty: orderQty },
+        params_json:
+          sizingMode === "pct"
+            ? { order_pct_equity: orderPct }
+            : { order_qty: orderQty },
         exchange_fee_bps: exFeeBps,
         slippage_bps: slipBps,
         funding_rate_8h_bps: fundingBps,
@@ -217,12 +227,12 @@ export function BacktestAiPage({
                 </select>
               </div>
               <div>
-                <label className="block text-[11px] text-slate-400 mb-1">Market &amp; Timeframe</label>
-                <div className="grid grid-cols-2 gap-1.5">
+                <label className="block text-[11px] text-slate-400 mb-1">Market · TF · Window</label>
+                <div className="grid grid-cols-3 gap-1">
                   <select
                     value={marketType}
                     onChange={(e) => setMarketType(e.target.value as "spot" | "perp")}
-                    className="w-full px-2.5 py-2 rounded-xl bg-[#0b0e14] border border-[#24304a]"
+                    className="w-full px-1.5 py-2 rounded-xl bg-[#0b0e14] border border-[#24304a]"
                   >
                     <option value="spot">Spot</option>
                     <option value="perp">Perp</option>
@@ -230,23 +240,71 @@ export function BacktestAiPage({
                   <select
                     value={timeframe}
                     onChange={(e) => setTimeframe(e.target.value as "15m" | "30m" | "1h")}
-                    className="w-full px-2.5 py-2 rounded-xl bg-[#0b0e14] border border-[#24304a]"
+                    className="w-full px-1.5 py-2 rounded-xl bg-[#0b0e14] border border-[#24304a]"
                   >
                     <option value="15m">15m</option>
                     <option value="30m">30m</option>
                     <option value="1h">1h</option>
                   </select>
+                  <select
+                    value={lookbackDays}
+                    onChange={(e) => setLookbackDays(Number(e.target.value))}
+                    className="w-full px-1.5 py-2 rounded-xl bg-[#0b0e14] border border-[#24304a]"
+                  >
+                    <option value={3}>3D</option>
+                    <option value={7}>7D</option>
+                    <option value={14}>14D</option>
+                    <option value={30}>30D</option>
+                  </select>
                 </div>
               </div>
               <div>
-                <label className="block text-[11px] text-slate-400 mb-1">{t("orderQty")}</label>
-                <input
-                  type="number"
-                  step="0.001"
-                  value={orderQty}
-                  onChange={(e) => setOrderQty(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl bg-[#0b0e14] border border-[#24304a] tabular-nums"
-                />
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-[11px] text-slate-400">
+                    {sizingMode === "pct" ? "仓位占比 (% 权益)" : t("orderQty")}
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setSizingMode((m) => (m === "pct" ? "qty" : "pct"))}
+                    className="text-[10px] text-indigo-300 hover:text-indigo-200 underline cursor-pointer"
+                  >
+                    {sizingMode === "pct" ? "切固定币数" : "切%权益"}
+                  </button>
+                </div>
+                {sizingMode === "pct" ? (
+                  <div className="grid grid-cols-2 gap-1">
+                    <input
+                      type="number"
+                      step="1"
+                      min="1"
+                      max="100"
+                      value={orderPct}
+                      onChange={(e) => setOrderPct(e.target.value)}
+                      className="w-full px-2.5 py-2 rounded-xl bg-[#0b0e14] border border-[#24304a] tabular-nums"
+                    />
+                    <select
+                      disabled={marketType === "spot"}
+                      value={marketType === "spot" ? 1 : leverage}
+                      onChange={(e) => setLeverage(Number(e.target.value))}
+                      className="w-full px-1.5 py-2 rounded-xl bg-[#0b0e14] border border-[#24304a] disabled:opacity-50"
+                    >
+                      {[1, 2, 3, 5, 10].map((x) => (
+                        <option key={x} value={x}>
+                          {x}x
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                ) : (
+                  <input
+                    type="number"
+                    step="0.001"
+                    min="0.0001"
+                    value={orderQty}
+                    onChange={(e) => setOrderQty(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-[#0b0e14] border border-[#24304a] tabular-nums"
+                  />
+                )}
               </div>
               <div>
                 <label className="block text-[11px] text-slate-400 mb-1">{t("btInitialCap")}</label>
@@ -305,10 +363,20 @@ export function BacktestAiPage({
                 <div className="flex items-center justify-between">
                   <div>
                     <h2 className="text-sm font-bold text-slate-100">
-                      {displayedRun.strategy_name} · {displayedRun.symbol} ({displayedRun.market_type.toUpperCase()} · {displayedRun.timeframe})
+                      {displayedRun.strategy_name} · {displayedRun.symbol} ({displayedRun.market_type.toUpperCase()}
+                      {Number(displayedRun.metrics_json.leverage || 1) > 1
+                        ? ` ${displayedRun.metrics_json.leverage}x`
+                        : ""}{" "}
+                      · {displayedRun.timeframe}
+                      {displayedRun.metrics_json.lookback_days
+                        ? ` · ${displayedRun.metrics_json.lookback_days}D`
+                        : ""}
+                      )
                     </h2>
                     <p className="text-xs text-slate-400">
-                      {displayedRun.metrics_json.bars} bars · {displayedRun.metrics_json.total_trades} closed trades
+                      {displayedRun.metrics_json.bars} bars · {displayedRun.metrics_json.total_trades} closed trades ·{" "}
+                      ${Number(displayedRun.metrics_json.initial_capital || 10000).toFixed(0)} → $
+                      {Number(displayedRun.metrics_json.final_equity || 10000).toFixed(2)}
                     </p>
                   </div>
                   <span className="text-xs font-mono text-amber-300">
@@ -352,6 +420,11 @@ export function BacktestAiPage({
                 {Number(displayedRun.metrics_json.skipped_buys_insufficient_cash || 0) > 0 && (
                   <div className="rounded-xl bg-amber-500/10 border border-amber-500/40 p-2.5 text-[11px] text-amber-200">
                     Skipped {displayedRun.metrics_json.skipped_buys_insufficient_cash} buy signal(s): initial capital is too small for the configured order quantity.
+                  </div>
+                )}
+                {Number(displayedRun.metrics_json.liquidations || 0) > 0 && (
+                  <div className="rounded-xl bg-rose-500/10 border border-rose-500/40 p-2.5 text-[11px] text-rose-200">
+                    Perp liquidation triggered ({displayedRun.metrics_json.liquidations}x) due to leverage drawdown.
                   </div>
                 )}
               </div>

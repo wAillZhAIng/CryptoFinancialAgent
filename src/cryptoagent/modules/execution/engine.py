@@ -248,6 +248,27 @@ class ExecutionEngine:
         self._paper_adapter.hydrate_position(account.id, bot.symbol, net_qty)
         return net_qty
 
+    async def _compute_bot_fill_position(
+        self, session: AsyncSession, bot: BotInstance
+    ) -> Decimal:
+        """Strictly isolate each bot's position to its own executed fills."""
+        rows = (
+            await session.execute(
+                select(Order.side, Fill.qty)
+                .join(Order, Fill.order_id == Order.id)
+                .where(Order.bot_id == bot.id)
+            )
+        ).all()
+        net_qty = Decimal("0")
+        for side, qty in rows:
+            if side == "buy":
+                net_qty += Decimal(qty)
+            else:
+                net_qty -= Decimal(qty)
+        if bot.market_type == "spot":
+            net_qty = max(Decimal("0"), net_qty)
+        return net_qty.quantize(Decimal("0.00000001"))
+
     async def get_bot_position_qty(
         self,
         bot: BotInstance,
@@ -258,12 +279,8 @@ class ExecutionEngine:
         adapter, err = self._resolve_adapter(bot, account)
         if adapter is None:
             return Decimal("0")
-        if (
-            bot.mode == "paper"
-            and session is not None
-            and not self._paper_adapter.has_position_cached(account.id, bot.symbol)
-        ):
-            return await self._hydrate_paper_position(session, bot, account)
+        if session is not None:
+            return await self._compute_bot_fill_position(session, bot)
         creds = (
             decrypt_account_credentials(account, self._vault) if bot.mode != "paper" else None
         )
@@ -382,11 +399,32 @@ class ExecutionEngine:
             if guard_signal is not None:
                 signal = guard_signal
             else:
+                eval_params = dict(bot.params_json or {})
+                order_pct = Decimal(str(eval_params.get("order_pct_equity", 0) or 0))
+                if order_pct > 0 and mark_price > 0:
+                    risk_cfg = bot.risk_config_json or {}
+                    alloc_usd = Decimal(
+                        str(
+                            risk_cfg.get("capital_allocation_usd")
+                            or eval_params.get("capital_allocation_usd")
+                            or risk_cfg.get("max_order_notional")
+                            or "10000"
+                        )
+                    )
+                    lev = (
+                        max(1, int(risk_cfg.get("leverage", 1) or 1))
+                        if bot.market_type == "perp"
+                        else 1
+                    )
+                    dyn_qty = (
+                        alloc_usd * (order_pct / Decimal("100")) * Decimal(lev) / mark_price
+                    ).quantize(Decimal("0.000001"))
+                    eval_params["order_qty"] = str(max(dyn_qty, Decimal("0.000001")))
                 strategy = get_strategy(bot.strategy_name)
                 signal = strategy.evaluate(
                     price_history=history,
                     current_position_qty=position_qty,
-                    params=bot.params_json,
+                    params=eval_params,
                 )
 
         if signal.side is None:
@@ -621,6 +659,7 @@ class ExecutionEngine:
                         bot.symbol,
                         exchange=account.exchange,
                         is_testnet=account.is_testnet,
+                        market_type=bot.market_type,
                         creds=creds,
                     )
                 except Exception as exc:

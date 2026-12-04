@@ -205,7 +205,7 @@ async def test_backtest_layered_strategies_validation_and_resampling(
         )
         assert r.status_code == 201, r.text
 
-    # 2. 1h resampling reduces 96x15m bars -> 24x1h bars instead of keeping 96 bars
+    # 2. 1h resampling with lookback_days=1 produces 24x1h bars instead of 96x15m bars
     r_1h = await m3_client.post(
         "/api/v1/backtest/run",
         json={
@@ -213,6 +213,7 @@ async def test_backtest_layered_strategies_validation_and_resampling(
             "symbol": "BTC/USDT",
             "market_type": "spot",
             "timeframe": "1h",
+            "lookback_days": 1,
             "initial_capital": "10000",
             "params_json": {"order_qty": "0.005"},
         },

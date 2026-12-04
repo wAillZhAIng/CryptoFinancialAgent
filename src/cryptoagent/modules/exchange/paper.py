@@ -115,6 +115,7 @@ class PaperExchangeAdapter(BaseExchangeAdapter):
         exchange_order_id: str,
         symbol: str,
         is_testnet: bool,
+        market_type: str = "spot",
         creds: PlainCredentials | None = None,
     ) -> OrderResult | None:
         return None
@@ -126,6 +127,7 @@ class PaperExchangeAdapter(BaseExchangeAdapter):
         *,
         exchange: str = "binance",
         is_testnet: bool = True,
+        market_type: str = "spot",
         creds: PlainCredentials | None = None,
     ) -> int:
         return 0

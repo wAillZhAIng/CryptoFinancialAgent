@@ -36,7 +36,10 @@ export function StrategyHubPage({
   const [botMode, setBotMode] = useState<"paper" | "testnet" | "live">("live");
   const [marketType, setMarketType] = useState<"spot" | "perp">("spot");
   const [symbol, setSymbol] = useState<string>("BTC/USDT");
-  const [orderQty, setOrderQty] = useState<string>("0.05");
+  const [sizingMode, setSizingMode] = useState<"pct" | "qty">("pct");
+  const [orderPct, setOrderPct] = useState<string>("25");
+  const [capitalAlloc, setCapitalAlloc] = useState<string>("2000");
+  const [orderQty, setOrderQty] = useState<string>("0.005");
   const [maxNotional, setMaxNotional] = useState<string>("10000");
   const [takeProfitPct, setTakeProfitPct] = useState<string>("4.0");
   const [stopLossPct, setStopLossPct] = useState<string>("2.5");
@@ -66,7 +69,13 @@ export function StrategyHubPage({
     }
     setLaunching(true);
     try {
-      const targetMode = keyIsCcxt ? botMode : "paper";
+      const targetMode = !keyIsCcxt
+        ? "paper"
+        : selectedKeyObj?.is_testnet && botMode === "live"
+          ? "testnet"
+          : !selectedKeyObj?.is_testnet && botMode === "testnet"
+            ? "live"
+            : botMode;
       if (targetMode === "live" && !user.accepted_live_risk_at) {
         const ok = window.confirm(
           "您正在启动【真钱实盘 LIVE】机器人！请确认您已充分知晓数字资产高波动与本金亏损风险，且本平台仅作为自动化软件工具执行交易。"
@@ -85,10 +94,13 @@ export function StrategyHubPage({
         mode: targetMode,
         params_json: {
           ...(currentStrat?.default_params || {}),
-          order_qty: orderQty,
+          ...(sizingMode === "pct"
+            ? { order_pct_equity: orderPct, capital_allocation_usd: capitalAlloc }
+            : { order_qty: orderQty }),
         },
         risk_config_json: {
           max_order_notional: maxNotional,
+          capital_allocation_usd: capitalAlloc,
           take_profit_pct: takeProfitPct,
           stop_loss_pct: stopLossPct,
           trailing_stop_pct: trailingStopPct,
@@ -268,7 +280,15 @@ export function StrategyHubPage({
             <div>
               <label className="block text-[11px] text-slate-400 mb-1">{t("botModeLabel")}</label>
               <select
-                value={keyIsCcxt ? botMode : "paper"}
+                value={
+                  !keyIsCcxt
+                    ? "paper"
+                    : selectedKeyObj?.is_testnet && botMode === "live"
+                      ? "testnet"
+                      : !selectedKeyObj?.is_testnet && botMode === "testnet"
+                        ? "live"
+                        : botMode
+                }
                 onChange={(e) => setBotMode(e.target.value as "paper" | "testnet" | "live")}
                 className="w-full px-3 py-2 rounded-xl bg-[#0b0e14] border border-[#24304a] text-xs focus:border-indigo-500 focus:outline-none"
               >
@@ -280,16 +300,52 @@ export function StrategyHubPage({
           </div>
           <div className="grid grid-cols-2 gap-2.5">
             <div>
-              <label className="block text-[11px] text-slate-400 mb-1">{t("orderQty")}</label>
-              <input
-                type="number"
-                step="0.001"
-                min="0.001"
-                required
-                value={orderQty}
-                onChange={(e) => setOrderQty(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl bg-[#0b0e14] border border-[#24304a] text-xs tabular-nums focus:border-indigo-500 focus:outline-none"
-              />
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-[11px] text-slate-400">
+                  {sizingMode === "pct" ? "单笔仓位 (% 资金)" : t("orderQty")}
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setSizingMode((m) => (m === "pct" ? "qty" : "pct"))}
+                  className="text-[10px] text-indigo-300 hover:text-indigo-200 underline cursor-pointer"
+                >
+                  {sizingMode === "pct" ? "固定币数" : "%资金"}
+                </button>
+              </div>
+              {sizingMode === "pct" ? (
+                <div className="grid grid-cols-2 gap-1">
+                  <input
+                    type="number"
+                    step="1"
+                    min="1"
+                    max="100"
+                    required
+                    value={orderPct}
+                    onChange={(e) => setOrderPct(e.target.value)}
+                    className="w-full px-2.5 py-2 rounded-xl bg-[#0b0e14] border border-[#24304a] text-xs tabular-nums focus:border-indigo-500 focus:outline-none"
+                  />
+                  <input
+                    type="number"
+                    step="100"
+                    min="50"
+                    required
+                    title="分配资金 (USD)"
+                    value={capitalAlloc}
+                    onChange={(e) => setCapitalAlloc(e.target.value)}
+                    className="w-full px-2.5 py-2 rounded-xl bg-[#0b0e14] border border-[#24304a] text-xs tabular-nums focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+              ) : (
+                <input
+                  type="number"
+                  step="0.001"
+                  min="0.001"
+                  required
+                  value={orderQty}
+                  onChange={(e) => setOrderQty(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl bg-[#0b0e14] border border-[#24304a] text-xs tabular-nums focus:border-indigo-500 focus:outline-none"
+                />
+              )}
             </div>
             <div>
               <label className="block text-[11px] text-slate-400 mb-1">

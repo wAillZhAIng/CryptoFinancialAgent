@@ -85,6 +85,7 @@ class BaseExchangeAdapter(ABC):
         exchange_order_id: str,
         symbol: str,
         is_testnet: bool,
+        market_type: str = "spot",
         creds: PlainCredentials | None = None,
     ) -> OrderResult | None:
         raise NotImplementedError
@@ -97,6 +98,7 @@ class BaseExchangeAdapter(ABC):
         *,
         exchange: str = "binance",
         is_testnet: bool = True,
+        market_type: str = "spot",
         creds: PlainCredentials | None = None,
     ) -> int:
         raise NotImplementedError

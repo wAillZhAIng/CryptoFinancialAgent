@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import random
 import time
 from collections import deque
@@ -66,6 +67,7 @@ class MarketDataHub:
         self._updated_at: dict[str, datetime] = {}
         self._history: dict[str, deque[Decimal]] = {}
         self._candles: dict[str, deque[CandleBar]] = {}
+        self._hist_cache: dict[tuple[str, str, int], tuple[float, list[CandleBar]]] = {}
 
         for sym, target_price in initial_prices.items():
             self._init_symbol_series(sym, target_price, now)
@@ -135,6 +137,141 @@ class MarketDataHub:
         sym = symbol.upper()
         self.get_price(sym)
         return list(self._history[sym])
+
+    async def fetch_historical_candles(
+        self,
+        symbol: str,
+        *,
+        timeframe: str = "15m",
+        lookback_days: int = 7,
+    ) -> list[CandleBar]:
+        """Fetch multi-day (up to 90D) historical candles from CEX or deterministic fallback."""
+        from cryptoagent.modules.backtest.engine import resample_candles
+
+        sym = symbol.upper()
+        tf = timeframe.strip().lower()
+        step_map = {"15m": 900, "30m": 1800, "1h": 3600, "4h": 14400}
+        step_sec = step_map.get(tf)
+        if step_sec is None:
+            supported = ", ".join(sorted(step_map.keys()))
+            raise ValueError(f"Unsupported timeframe '{timeframe}'. Supported: {supported}")
+
+        days = max(1, min(90, int(lookback_days)))
+        target_bars = min(2500, max(24, int(days * 86400 // step_sec)))
+
+        if self._source_mode == "simulated":
+            if days <= 2 and tf == "15m":
+                return self.get_candles(sym, 240)
+            return self._build_simulated_history(sym, step_sec, target_bars)
+
+        cache_key = (sym, tf, days)
+        now_mono = time.monotonic()
+        cached = self._hist_cache.get(cache_key)
+        if cached is not None and (now_mono - cached[0]) < 300.0:
+            return list(cached[1])
+
+        cls_map = {
+            "binance": ccxt_async.binance,
+            "okx": ccxt_async.okx,
+            "bybit": ccxt_async.bybit,
+        }
+        ex_cls = cls_map.get(self._exchange, ccxt_async.binance)
+        cfg: dict[str, object] = {"enableRateLimit": True, "timeout": self._timeout_ms}
+        if self._proxy_url:
+            cfg["aiohttp_proxy"] = self._proxy_url
+
+        client = ex_cls(cfg)
+        try:
+            end_ms = int(datetime.now(UTC).timestamp() * 1000)
+            cursor_ms = end_ms - target_bars * step_sec * 1000
+            by_ts: dict[int, CandleBar] = {}
+            for _ in range(3):
+                batch = await client.fetch_ohlcv(
+                    sym, timeframe=tf, since=cursor_ms, limit=1000
+                )
+                if not batch:
+                    break
+                for row in batch:
+                    ts_sec = int(row[0] // 1000)
+                    by_ts[ts_sec] = CandleBar(
+                        time=ts_sec,
+                        open=Decimal(str(row[1])).quantize(Decimal("0.01")),
+                        high=Decimal(str(row[2])).quantize(Decimal("0.01")),
+                        low=Decimal(str(row[3])).quantize(Decimal("0.01")),
+                        close=Decimal(str(row[4])).quantize(Decimal("0.01")),
+                        volume=Decimal(str(round(float(row[5]), 2))),
+                    )
+                last_ms = int(batch[-1][0])
+                if len(batch) < 1000 or last_ms <= cursor_ms:
+                    break
+                cursor_ms = last_ms + step_sec * 1000
+                if cursor_ms >= end_ms:
+                    break
+
+            bars = [by_ts[k] for k in sorted(by_ts.keys())][-target_bars:]
+            if len(bars) >= 20:
+                self._hist_cache[cache_key] = (now_mono, bars)
+                return list(bars)
+        except Exception as exc:
+            logger.info(
+                "Historical OHLCV fetch failed for %s (%s %dd): %s",
+                sym,
+                tf,
+                days,
+                type(exc).__name__,
+            )
+        finally:
+            await client.close()
+
+        return resample_candles(self.get_candles(sym, 240), tf)
+
+    def _build_simulated_history(
+        self, sym: str, step_sec: int, target_bars: int
+    ) -> list[CandleBar]:
+        now = datetime.now(UTC)
+        end_slot = int(now.timestamp()) // step_sec * step_sec
+        end_price = self.get_price(sym)
+        rng = random.Random(hash((sym, step_sec, target_bars)) & 0xFFFFFFFF)
+        bars: list[CandleBar] = []
+        price = (end_price * Decimal("0.94")).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        vol_scale = Decimal(str(math.sqrt(step_sec / 900.0)))
+        for i in range(target_bars):
+            ts = end_slot - (target_bars - 1 - i) * step_sec
+            drift = Decimal("0.0001") + Decimal(str(rng.uniform(-0.0045, 0.0047))) * vol_scale
+            close = (
+                end_price
+                if i == target_bars - 1
+                else max(
+                    Decimal("0.01"),
+                    (price * (Decimal("1") + drift)).quantize(
+                        Decimal("0.01"), rounding=ROUND_HALF_UP
+                    ),
+                )
+            )
+            wick = Decimal(str(rng.uniform(0.0008, 0.004))) * vol_scale
+            high = (max(price, close) * (Decimal("1") + wick)).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+            low = max(
+                Decimal("0.01"),
+                (min(price, close) * (Decimal("1") - wick)).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                ),
+            )
+            bars.append(
+                CandleBar(
+                    time=ts,
+                    open=price,
+                    high=high,
+                    low=low,
+                    close=close,
+                    volume=Decimal(str(round(rng.uniform(15.0, 220.0), 2))),
+                )
+            )
+            price = close
+        return bars
 
     def get_candles(self, symbol: str, limit: int = 96) -> list[CandleBar]:
         sym = symbol.upper()

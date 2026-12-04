@@ -121,6 +121,8 @@ class CcxtCexAdapter(BaseExchangeAdapter):
         options: dict[str, Any] = {
             "defaultType": "swap" if market_type == "perp" else "spot",
         }
+        if ex == "binance":
+            options["fetchMarkets"] = {"types": ["linear"] if market_type == "perp" else ["spot"]}
         if broker_id:
             if ex == "bybit":
                 options["brokerId"] = broker_id
@@ -316,12 +318,17 @@ class CcxtCexAdapter(BaseExchangeAdapter):
                 params["reduceOnly"] = True
 
             # BUG #4 fix: enforce exchange market step precision, min notional, and perp leverage
+            exec_symbol = req.symbol
             qty_float = float(req.qty)
             if hasattr(client, "load_markets"):
                 markets = await client.load_markets()
                 market = (markets or {}).get(req.symbol)
+                if market is None and req.market_type == "perp":
+                    market = (markets or {}).get(f"{req.symbol}:USDT")
+                if market and market.get("symbol"):
+                    exec_symbol = str(market["symbol"])
                 if hasattr(client, "amount_to_precision") and market:
-                    qty_float = float(client.amount_to_precision(req.symbol, qty_float))
+                    qty_float = float(client.amount_to_precision(exec_symbol, qty_float))
                 if market:
                     min_cost = ((market.get("limits") or {}).get("cost") or {}).get("min")
                     est_cost = Decimal(str(qty_float)) * (req.price or mark_price)
@@ -333,20 +340,20 @@ class CcxtCexAdapter(BaseExchangeAdapter):
                         )
             if req.market_type == "perp" and req.leverage > 1 and hasattr(client, "set_leverage"):
                 try:
-                    await client.set_leverage(req.leverage, req.symbol)
+                    await client.set_leverage(req.leverage, exec_symbol)
                 except Exception:
-                    logger.debug("set_leverage skipped on %s for %s", ex, req.symbol)
+                    logger.debug("set_leverage skipped on %s for %s", ex, exec_symbol)
 
             order_price = float(req.price) if (req.order_type == "limit" and req.price) else None
             raw = await client.create_order(
-                req.symbol,
+                exec_symbol,
                 req.order_type,
                 req.side,
                 qty_float,
                 order_price,
                 params,
             )
-            return await self._normalize_order_with_fills(client, req.symbol, raw, mark_price)
+            return await self._normalize_order_with_fills(client, exec_symbol, raw, mark_price)
         except CexAdapterError:
             raise
         except Exception as exc:
@@ -415,11 +422,17 @@ class CcxtCexAdapter(BaseExchangeAdapter):
         exchange_order_id: str,
         symbol: str,
         is_testnet: bool,
+        market_type: str = "spot",
         creds: PlainCredentials | None = None,
     ) -> OrderResult | None:
         if creds is None:
             return None
-        client = self._build_client(exchange=exchange, creds=creds, is_testnet=is_testnet)
+        client = self._build_client(
+            exchange=exchange,
+            creds=creds,
+            is_testnet=is_testnet,
+            market_type=market_type,
+        )
         try:
             raw = await client.fetch_order(exchange_order_id, symbol)
             return await self._normalize_order_with_fills(client, symbol, raw)
@@ -433,11 +446,17 @@ class CcxtCexAdapter(BaseExchangeAdapter):
         *,
         exchange: str = "binance",
         is_testnet: bool = True,
+        market_type: str = "spot",
         creds: PlainCredentials | None = None,
     ) -> int:
         if creds is None:
             return 0
-        client = self._build_client(exchange=exchange, creds=creds, is_testnet=is_testnet)
+        client = self._build_client(
+            exchange=exchange,
+            creds=creds,
+            is_testnet=is_testnet,
+            market_type=market_type,
+        )
         try:
             if hasattr(client, "cancel_all_orders"):
                 res = await client.cancel_all_orders(symbol)
