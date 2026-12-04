@@ -404,3 +404,43 @@ async def test_testnet_partial_fill_reconciliation_and_failure_rollback(m2_env) 
     acct_after_fail = await client.get("/api/v1/billing/account", headers=h)
     assert Decimal(acct_after_fail.json()["frozen_balance"]) == Decimal("0")
     assert Decimal(acct_after_fail.json()["available_balance"]) == Decimal("45.25000000")
+
+
+async def test_binance_testnet_ignores_account_level_can_withdraw(m2_env) -> None:
+    """Regression: Binance Spot Testnet /api/v3/account always reports canWithdraw=True.
+
+    That is an account-level flag (testnet has no withdrawals / apiRestrictions), so it must
+    not block key binding on testnet, while mainnet must still reject withdraw-enabled keys.
+    """
+    client, _state = m2_env
+    user = await _register_login(client, "cex_testnet_wd@example.com")
+    h = _hdr(user["access_token"])
+
+    # FakeCcxtClient.privateGetAccount() returns canWithdraw=True for keys containing "withdraw"
+    tn = await client.post(
+        "/api/v1/keys/bind",
+        json={
+            "exchange": "binance",
+            "api_key": "bn_testnet_withdraw_flag_key",
+            "api_secret": "bn_secret",
+            "is_testnet": True,
+            "adapter_mode": "ccxt",
+        },
+        headers=h,
+    )
+    assert tn.status_code == 201
+    assert tn.json()["can_withdraw"] is False
+
+    live = await client.post(
+        "/api/v1/keys/bind",
+        json={
+            "exchange": "binance",
+            "api_key": "bn_live_withdraw_key",
+            "api_secret": "bn_secret",
+            "is_testnet": False,
+            "adapter_mode": "ccxt",
+        },
+        headers=h,
+    )
+    assert live.status_code == 403
+    assert live.json()["detail"]["code"] == "withdraw_permission_forbidden"

@@ -195,7 +195,10 @@ class CcxtCexAdapter(BaseExchangeAdapter):
                 else f"bn_tn_{hashlib.sha256(api_key.encode()).hexdigest()[:14]}"
             )
             can_trade = bool(acct.get("canTrade", True))
-            can_withdraw = bool(acct.get("canWithdraw", False))
+            # On Binance Spot Testnet, /api/v3/account returns account-level canWithdraw=True
+            # for all accounts and there are no withdrawal endpoints or apiRestrictions API,
+            # so this flag is not an API-key permission and must not block binding.
+            can_withdraw = False
             return CredentialVerificationResult(
                 exchange="binance",
                 exchange_uid=uid,
