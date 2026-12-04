@@ -52,7 +52,7 @@ class MarketDataHub:
         self._proxy_url = proxy_url.strip()
         self._timeout_ms = timeout_ms
         self.active_source: str = "simulated"
-        self._live_candles_seeded = False
+        self._seeded_symbols: set[str] = set()
         self._live_backoff_until = 0.0
         now = datetime.now(UTC)
         initial_prices: dict[str, Decimal] = {
@@ -243,10 +243,12 @@ class MarketDataHub:
                 self._update_latest_candle(sym, last_price, now)
                 updated_any = True
 
-            if updated_any and not self._live_candles_seeded:
+            if updated_any:
                 for sym in symbols:
+                    if sym in self._seeded_symbols:
+                        continue
                     try:
-                        ohlcv = await client.fetch_ohlcv(sym, timeframe="15m", limit=96)
+                        ohlcv = await client.fetch_ohlcv(sym, timeframe="15m", limit=240)
                         if ohlcv:
                             bars: deque[CandleBar] = deque(maxlen=240)
                             for row in ohlcv:
@@ -261,9 +263,12 @@ class MarketDataHub:
                                     )
                                 )
                             self._candles[sym] = bars
+                            # Replace synthetic bootstrap history with real closes so strategies
+                            # never see a fake-vs-live price discontinuity.
+                            self._history[sym] = deque((b.close for b in bars), maxlen=240)
+                            self._seeded_symbols.add(sym)
                     except Exception:
                         continue
-                self._live_candles_seeded = True
 
             if updated_any:
                 self.active_source = f"live_{self._exchange}"

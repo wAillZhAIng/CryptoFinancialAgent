@@ -9,6 +9,39 @@ import {
   type BacktestRun,
 } from "../lib/api";
 
+function renderInline(text: string): React.ReactNode[] {
+  // supports **bold** and `code` segments without using innerHTML
+  return text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).filter(Boolean).map((part, i) => {
+    if (part.startsWith("**") && part.endsWith("**")) return <b key={i}>{part.slice(2, -2)}</b>;
+    if (part.startsWith("`") && part.endsWith("`"))
+      return (
+        <code key={i} className="font-mono text-amber-300">
+          {part.slice(1, -1)}
+        </code>
+      );
+    return <span key={i}>{part}</span>;
+  });
+}
+
+function renderMiniMarkdown(md: string): React.ReactNode[] {
+  return md.split("\n").map((line, i) => {
+    if (line.startsWith("### "))
+      return (
+        <div key={i} className="font-bold text-slate-100 pt-1">
+          {renderInline(line.slice(4))}
+        </div>
+      );
+    if (line.startsWith("- "))
+      return (
+        <div key={i} className="pl-3">
+          • {renderInline(line.slice(2))}
+        </div>
+      );
+    if (!line.trim()) return <div key={i} className="h-1" />;
+    return <div key={i}>{renderInline(line)}</div>;
+  });
+}
+
 export function BacktestAiPage({
   aiRegime,
   backtestRuns,
@@ -24,13 +57,20 @@ export function BacktestAiPage({
 }) {
   const { t } = useI18n();
   const [tab, setTab] = useState<"backtest" | "ai">("backtest");
+  const defaultQtyBySymbol: Record<string, string> = {
+    "BTC/USDT": "0.005",
+    "ETH/USDT": "0.1",
+    "SOL/USDT": "2",
+    "BNB/USDT": "0.3",
+  };
 
   // Backtest form state
   const [strategyName, setStrategyName] = useState("simple_momentum");
   const [symbol, setSymbol] = useState("BTC/USDT");
   const [marketType, setMarketType] = useState<"spot" | "perp">("spot");
+  const [timeframe, setTimeframe] = useState<"15m" | "30m" | "1h">("15m");
   const [initialCapital, setInitialCapital] = useState("10000");
-  const [orderQty, setOrderQty] = useState("0.05");
+  const [orderQty, setOrderQty] = useState("0.005");
   const [exFeeBps, setExFeeBps] = useState("4");
   const [slipBps, setSlipBps] = useState("2");
   const [fundingBps, setFundingBps] = useState("1");
@@ -46,12 +86,17 @@ export function BacktestAiPage({
 
   async function handleRunBacktest(e: React.FormEvent) {
     e.preventDefault();
+    if (!(Number(orderQty) > 0) || !(Number(initialCapital) > 0)) {
+      onToast("Order quantity and initial capital must be positive numbers", "err");
+      return;
+    }
     setRunningBt(true);
     try {
       const res = await api.runBacktest({
         strategy_name: strategyName,
         symbol,
         market_type: marketType,
+        timeframe,
         initial_capital: initialCapital,
         params_json: { order_qty: orderQty },
         exchange_fee_bps: exFeeBps,
@@ -158,7 +203,10 @@ export function BacktestAiPage({
                 <label className="block text-[11px] text-slate-400 mb-1">{t("tradingPair")}</label>
                 <select
                   value={symbol}
-                  onChange={(e) => setSymbol(e.target.value)}
+                  onChange={(e) => {
+                    setSymbol(e.target.value);
+                    setOrderQty(defaultQtyBySymbol[e.target.value] ?? orderQty);
+                  }}
                   className="w-full px-3 py-2 rounded-xl bg-[#0b0e14] border border-[#24304a]"
                 >
                   {["BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT"].map((s) => (
@@ -169,15 +217,26 @@ export function BacktestAiPage({
                 </select>
               </div>
               <div>
-                <label className="block text-[11px] text-slate-400 mb-1">Market</label>
-                <select
-                  value={marketType}
-                  onChange={(e) => setMarketType(e.target.value as "spot" | "perp")}
-                  className="w-full px-3 py-2 rounded-xl bg-[#0b0e14] border border-[#24304a]"
-                >
-                  <option value="spot">Spot</option>
-                  <option value="perp">Perp (With Funding)</option>
-                </select>
+                <label className="block text-[11px] text-slate-400 mb-1">Market &amp; Timeframe</label>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <select
+                    value={marketType}
+                    onChange={(e) => setMarketType(e.target.value as "spot" | "perp")}
+                    className="w-full px-2.5 py-2 rounded-xl bg-[#0b0e14] border border-[#24304a]"
+                  >
+                    <option value="spot">Spot</option>
+                    <option value="perp">Perp</option>
+                  </select>
+                  <select
+                    value={timeframe}
+                    onChange={(e) => setTimeframe(e.target.value as "15m" | "30m" | "1h")}
+                    className="w-full px-2.5 py-2 rounded-xl bg-[#0b0e14] border border-[#24304a]"
+                  >
+                    <option value="15m">15m</option>
+                    <option value="30m">30m</option>
+                    <option value="1h">1h</option>
+                  </select>
+                </div>
               </div>
               <div>
                 <label className="block text-[11px] text-slate-400 mb-1">{t("orderQty")}</label>
@@ -246,7 +305,7 @@ export function BacktestAiPage({
                 <div className="flex items-center justify-between">
                   <div>
                     <h2 className="text-sm font-bold text-slate-100">
-                      {displayedRun.strategy_name} · {displayedRun.symbol} ({displayedRun.market_type.toUpperCase()})
+                      {displayedRun.strategy_name} · {displayedRun.symbol} ({displayedRun.market_type.toUpperCase()} · {displayedRun.timeframe})
                     </h2>
                     <p className="text-xs text-slate-400">
                       {displayedRun.metrics_json.bars} bars · {displayedRun.metrics_json.total_trades} closed trades
@@ -290,6 +349,50 @@ export function BacktestAiPage({
                   <div>Platform Credits: ${displayedRun.metrics_json.platform_fees_usd}</div>
                   <div>Perp Funding: ${displayedRun.metrics_json.funding_fees_usd}</div>
                 </div>
+                {Number(displayedRun.metrics_json.skipped_buys_insufficient_cash || 0) > 0 && (
+                  <div className="rounded-xl bg-amber-500/10 border border-amber-500/40 p-2.5 text-[11px] text-amber-200">
+                    Skipped {displayedRun.metrics_json.skipped_buys_insufficient_cash} buy signal(s): initial capital is too small for the configured order quantity.
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Simulated trades of the latest run (only returned by the run endpoint) */}
+          {displayedRun && displayedRun.trades && displayedRun.trades.length > 0 && (
+            <div className="bg-[#111622] border border-[#1f283d] rounded-2xl p-5">
+              <h2 className="text-sm font-bold text-slate-100 mb-3">
+                Simulated trades ({displayedRun.trades.length})
+              </h2>
+              <div className="overflow-x-auto max-h-64 overflow-y-auto">
+                <table className="w-full text-left text-xs tabular-nums">
+                  <thead>
+                    <tr className="text-slate-400 border-b border-[#1f283d]">
+                      <th className="py-2 pr-4">Entry</th>
+                      <th className="py-2 pr-4">Exit</th>
+                      <th className="py-2 pr-4">Qty</th>
+                      <th className="py-2 pr-4">Entry px</th>
+                      <th className="py-2 pr-4">Exit px</th>
+                      <th className="py-2 pr-4">Net PnL</th>
+                      <th className="py-2">Fees</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#1a2235]">
+                    {displayedRun.trades.slice(-30).map((tr, i) => (
+                      <tr key={i}>
+                        <td className="py-2 pr-4">{new Date(tr.entry_time * 1000).toLocaleString()}</td>
+                        <td className="py-2 pr-4">{new Date(tr.exit_time * 1000).toLocaleString()}</td>
+                        <td className="py-2 pr-4">{tr.qty}</td>
+                        <td className="py-2 pr-4">{tr.entry_price}</td>
+                        <td className="py-2 pr-4">{tr.exit_price}</td>
+                        <td className={`py-2 pr-4 ${tr.net_pnl_usd >= 0 ? "text-emerald-300" : "text-rose-300"}`}>
+                          {tr.net_pnl_usd}
+                        </td>
+                        <td className="py-2">{tr.fees_usd}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </div>
           )}
@@ -426,9 +529,9 @@ export function BacktestAiPage({
                       </span>
                       <span>{new Date(rep.created_at).toLocaleString()}</span>
                     </div>
-                    <pre className="whitespace-pre-wrap font-sans text-xs text-slate-200 leading-relaxed">
-                      {rep.summary_md}
-                    </pre>
+                    <div className="text-xs text-slate-200 leading-relaxed space-y-1">
+                      {renderMiniMarkdown(rep.summary_md)}
+                    </div>
                   </div>
                 ))
               )}

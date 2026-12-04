@@ -15,6 +15,54 @@ from cryptoagent.modules.strategy.base import get_strategy
 
 _BPS = Decimal("10000")
 
+# timeframe -> (bars per year, bars per 8h funding interval)
+_TIMEFRAME_BARS: dict[str, tuple[float, int]] = {
+    "1m": (525600.0, 480),
+    "5m": (105120.0, 96),
+    "15m": (35040.0, 32),
+    "30m": (17520.0, 16),
+    "1h": (8760.0, 8),
+    "4h": (2190.0, 2),
+    "1d": (365.0, 1),
+}
+
+_RESAMPLE_15M_FACTORS: dict[str, int] = {
+    "15m": 1,
+    "30m": 2,
+    "1h": 4,
+    "4h": 16,
+}
+
+
+def resample_candles(candles: list[CandleBar], timeframe: str) -> list[CandleBar]:
+    """Aggregate 15m hub candles into supported higher timeframes for backtesting."""
+    tf = timeframe.strip().lower()
+    factor = _RESAMPLE_15M_FACTORS.get(tf)
+    if factor is None:
+        supported = ", ".join(sorted(_RESAMPLE_15M_FACTORS.keys()))
+        raise ValueError(f"Unsupported timeframe '{timeframe}'. Supported: {supported}")
+    if factor == 1:
+        return list(candles)
+
+    aggregated: list[CandleBar] = []
+    # Align from the most recent bars so incomplete leading bars are dropped cleanly
+    start = len(candles) % factor
+    for i in range(start, len(candles), factor):
+        chunk = candles[i : i + factor]
+        if len(chunk) < factor:
+            continue
+        aggregated.append(
+            CandleBar(
+                time=chunk[0].time,
+                open=chunk[0].open,
+                high=max(b.high for b in chunk),
+                low=min(b.low for b in chunk),
+                close=chunk[-1].close,
+                volume=sum((b.volume for b in chunk), Decimal("0")),
+            )
+        )
+    return aggregated
+
 
 @dataclass(frozen=True)
 class BacktestConfig:
@@ -45,6 +93,13 @@ def _simulate_slice(
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     strategy = get_strategy(cfg.strategy_name)
     params = dict(cfg.params or {"order_qty": "0.02"})
+    try:
+        order_qty_cfg = Decimal(str(params.get("order_qty", "0.02")))
+    except Exception as exc:
+        raise ValueError("order_qty must be a valid number") from exc
+    if order_qty_cfg <= 0:
+        raise ValueError("order_qty must be positive")
+    bars_per_year, funding_interval_bars = _TIMEFRAME_BARS.get(cfg.timeframe, (35040.0, 32))
 
     cash = cfg.initial_capital
     position_qty = Decimal("0")
@@ -54,6 +109,7 @@ def _simulate_slice(
     total_exchange_fees = Decimal("0")
     total_platform_fees = Decimal("0")
     total_funding_fees = Decimal("0")
+    skipped_buys_insufficient_cash = 0
 
     equity_curve: list[dict[str, Any]] = []
     trades: list[dict[str, Any]] = []
@@ -67,8 +123,13 @@ def _simulate_slice(
     for idx, bar in enumerate(candles):
         closes.append(bar.close)
 
-        # Apply 8-hour perp funding cost every 32 bars (15m * 32 = 8h)
-        if cfg.market_type == "perp" and position_qty > 0 and idx > 0 and idx % 32 == 0:
+        # Apply 8-hour perp funding cost every N bars (N derived from timeframe)
+        if (
+            cfg.market_type == "perp"
+            and position_qty > 0
+            and idx > 0
+            and idx % funding_interval_bars == 0
+        ):
             funding = (position_qty * bar.close * cfg.funding_rate_8h_bps / _BPS).quantize(
                 Decimal("0.00000001")
             )
@@ -81,7 +142,7 @@ def _simulate_slice(
             params=params,
         )
 
-        if signal.side == "buy" and signal.qty > 0 and position_qty <= 0:
+        if signal.side == "buy" and signal.qty > 0:
             fill_price = (bar.close * (Decimal("1") + cfg.slippage_bps / _BPS)).quantize(
                 Decimal("0.01"), rounding=ROUND_HALF_UP
             )
@@ -91,11 +152,21 @@ def _simulate_slice(
             total_cost = notional + ex_fee + plat_fee
             if cash >= total_cost:
                 cash -= total_cost
-                position_qty = signal.qty
-                entry_price = fill_price
-                entry_time = bar.time
+                if position_qty <= 0:
+                    entry_time = bar.time
+                    entry_price = fill_price
+                    position_qty = signal.qty
+                else:
+                    # Layered entry (grid / DCA): track the weighted-average entry price
+                    entry_price = (entry_price * position_qty + fill_price * signal.qty) / (
+                        position_qty + signal.qty
+                    )
+                    position_qty += signal.qty
+                params["_runtime_entry_price"] = str(entry_price)
                 total_exchange_fees += ex_fee
                 total_platform_fees += plat_fee
+            else:
+                skipped_buys_insufficient_cash += 1
 
         elif signal.side == "sell" and position_qty > 0:
             sell_qty = min(signal.qty, position_qty)
@@ -133,6 +204,7 @@ def _simulate_slice(
             if position_qty <= 0:
                 position_qty = Decimal("0")
                 entry_price = Decimal("0")
+                params.pop("_runtime_entry_price", None)
 
         equity = cash + position_qty * bar.close
         if equity > peak_equity:
@@ -154,9 +226,9 @@ def _simulate_slice(
         else 0.0
     )
 
-    # Annualize assuming 15m bars (96 bars/day * 365 = 35040 bars/year)
+    # Annualize using the configured timeframe (e.g. 15m -> 35040 bars/year)
     bars_count = max(1, len(candles))
-    annual_factor = 35040.0 / bars_count
+    annual_factor = bars_per_year / bars_count
     apr_pct = total_return_pct * annual_factor
 
     mean_ret = sum(bar_returns) / len(bar_returns) if bar_returns else 0.0
@@ -164,7 +236,7 @@ def _simulate_slice(
         sum((r - mean_ret) ** 2 for r in bar_returns) / len(bar_returns) if bar_returns else 0.0
     )
     std_ret = math.sqrt(variance)
-    sharpe = (mean_ret / std_ret * math.sqrt(35040.0)) if std_ret > 1e-12 else 0.0
+    sharpe = (mean_ret / std_ret * math.sqrt(bars_per_year)) if std_ret > 1e-12 else 0.0
 
     wins = [tr for tr in trades if tr["net_pnl_usd"] > 0]
     losses = [tr for tr in trades if tr["net_pnl_usd"] <= 0]
@@ -189,6 +261,7 @@ def _simulate_slice(
         "platform_fees_usd": round(float(total_platform_fees), 4),
         "funding_fees_usd": round(float(total_funding_fees), 4),
         "total_friction_usd": round(float(total_friction), 4),
+        "skipped_buys_insufficient_cash": skipped_buys_insufficient_cash,
     }
     return metrics, equity_curve, trades
 

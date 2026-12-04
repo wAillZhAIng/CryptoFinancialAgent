@@ -17,7 +17,11 @@ from cryptoagent.api.v1.schemas import (
 from cryptoagent.models.tables import AiReviewReport, BacktestRun, User
 from cryptoagent.modules.ai_brain.regime import get_latest_regime, refresh_global_regime
 from cryptoagent.modules.ai_brain.review import AiQuotaError, generate_daily_review
-from cryptoagent.modules.backtest.engine import BacktestConfig, execute_and_persist_backtest
+from cryptoagent.modules.backtest.engine import (
+    BacktestConfig,
+    execute_and_persist_backtest,
+    resample_candles,
+)
 from cryptoagent.modules.billing.service import get_fee_policy
 from cryptoagent.modules.strategy.base import STRATEGY_REGISTRY
 
@@ -55,6 +59,7 @@ async def run_backtest(
         oos_ratio=body.oos_ratio,
     )
     try:
+        candles = resample_candles(candles, body.timeframe)
         run, output = await execute_and_persist_backtest(
             db, user=user, candles=candles, cfg=cfg
         )
@@ -123,10 +128,14 @@ async def get_ai_regime_latest(
 
 @router.post("/ai/regime/refresh", response_model=AiRegimeResponse, status_code=201)
 async def refresh_ai_regime(
-    _user: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     container: AppContainer = Depends(get_container),
 ) -> AiRegimeResponse:
+    # Global regime snapshot is shared by all tenants and may call a paid LLM: throttle bursts.
+    await container.rate_limiter.check(
+        f"ai_regime_refresh:{user.id}", max_requests=5, window_seconds=60
+    )
     snap = await refresh_global_regime(
         db, market_hub=container.market_hub, settings=container.settings
     )

@@ -630,6 +630,7 @@ export const api = {
     strategy_name: string;
     symbol: string;
     market_type: "spot" | "perp";
+    timeframe?: string;
     initial_capital: string;
     params_json: Record<string, unknown>;
     exchange_fee_bps: string;

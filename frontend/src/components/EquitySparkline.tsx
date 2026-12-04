@@ -18,7 +18,7 @@ export function EquitySparkline({
   const range = max - min || 1;
   const coords = points.map((p, idx) => {
     const x = (idx / (points.length - 1)) * width;
-    const y = height - 6 - ((p - min) / range) * (height - 12);
+    const y = max === min ? height / 2 : height - 6 - ((p - min) / range) * (height - 12);
     return { x, y };
   });
   const lineD = coords.map((c, i) => `${i === 0 ? "M" : "L"}${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" ");
