@@ -11,7 +11,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from cryptoagent.models.tables import BacktestRun, User
 from cryptoagent.modules.market_data.hub import CandleBar
-from cryptoagent.modules.strategy.base import get_strategy
+from cryptoagent.modules.strategy.base import (
+    STRATEGY_DEFAULT_RISK,
+    TradeSignal,
+    get_strategy,
+)
 
 _BPS = Decimal("10000")
 
@@ -110,13 +114,33 @@ def _simulate_slice(
             raise ValueError("order_qty must be positive")
     lev = max(1, int(cfg.leverage or 1)) if cfg.market_type == "perp" else 1
     bars_per_year, funding_interval_bars = _TIMEFRAME_BARS.get(cfg.timeframe, (35040.0, 32))
+    params["_market_type"] = cfg.market_type
+
+    default_risk = STRATEGY_DEFAULT_RISK.get(cfg.strategy_name, {})
+    tp_pct = Decimal(
+        str(params.get("take_profit_pct", default_risk.get("take_profit_pct", 0)) or 0)
+    ) / Decimal("100")
+    sl_pct = Decimal(
+        str(params.get("stop_loss_pct", default_risk.get("stop_loss_pct", 0)) or 0)
+    ) / Decimal("100")
+    trail_pct = Decimal(
+        str(params.get("trailing_stop_pct", default_risk.get("trailing_stop_pct", 0)) or 0)
+    ) / Decimal("100")
+    trail_arm_default = default_risk.get("trailing_arm_pct", Decimal("1.2"))
+    trail_arm_pct = Decimal(
+        str(params.get("trailing_arm_pct", trail_arm_default) or 0)
+    ) / Decimal("100")
 
     cash = cfg.initial_capital
     margin_used = Decimal("0")
     position_qty = Decimal("0")
     entry_price = Decimal("0")
+    peak_price = Decimal("0")
+    trough_price = Decimal("0")
     entry_time = 0
     anchored_order_qty: Decimal | None = None
+    grid_anchor = Decimal("0")
+    cooldown = 0
 
     total_exchange_fees = Decimal("0")
     total_platform_fees = Decimal("0")
@@ -135,25 +159,35 @@ def _simulate_slice(
 
     for idx, bar in enumerate(candles):
         closes.append(bar.close)
+        if cooldown > 0:
+            cooldown -= 1
 
-        # Apply 8-hour perp funding cost every N bars (N derived from timeframe)
+        # Apply 8-hour perp funding every N bars (longs pay, shorts receive)
         if (
             cfg.market_type == "perp"
-            and position_qty > 0
+            and position_qty != 0
             and idx > 0
             and idx % funding_interval_bars == 0
         ):
-            funding = (position_qty * bar.close * cfg.funding_rate_8h_bps / _BPS).quantize(
+            funding = (abs(position_qty) * bar.close * cfg.funding_rate_8h_bps / _BPS).quantize(
                 Decimal("0.00000001")
             )
-            cash -= funding
-            total_funding_fees += funding
+            if position_qty > 0:
+                cash -= funding
+                total_funding_fees += funding
+            else:
+                cash += funding
+                total_funding_fees -= funding
+
+        if position_qty == 0:
+            grid_anchor = bar.close
+        params["_runtime_grid_anchor"] = str(grid_anchor)
 
         if order_pct_equity > 0 and bar.close > 0:
-            if position_qty <= 0 or anchored_order_qty is None:
+            if position_qty == 0 or anchored_order_qty is None:
                 cur_eq = (
                     cash + margin_used + (bar.close - entry_price) * position_qty
-                    if cfg.market_type == "perp" and position_qty > 0
+                    if cfg.market_type == "perp" and position_qty != 0
                     else cash + position_qty * bar.close
                 )
                 target_notional = max(Decimal("0"), cur_eq) * (
@@ -165,98 +199,214 @@ def _simulate_slice(
                 )
             params["order_qty"] = str(anchored_order_qty)
 
-        signal = strategy.evaluate(
-            price_history=closes,
-            current_position_qty=position_qty,
-            params=params,
-        )
+        # Evaluate TP / SL / Armed Trailing Stop guardrail first
+        signal: TradeSignal | None = None
+        if position_qty > 0 and entry_price > 0 and cfg.strategy_name != "ping_pong_demo":
+            peak_price = max(peak_price, bar.close)
+            pnl_r = (bar.close - entry_price) / entry_price
+            dd_r = ((peak_price - bar.close) / peak_price) if peak_price > 0 else Decimal("0")
+            if sl_pct > 0 and pnl_r <= -sl_pct:
+                signal = TradeSignal("sell", position_qty, f"sl_triggered({pnl_r*100:.2f}%)")
+            elif (
+                trail_pct > 0
+                and peak_price >= entry_price * (Decimal("1") + trail_arm_pct)
+                and dd_r >= trail_pct
+            ):
+                signal = TradeSignal("sell", position_qty, f"trailing_stop(-{dd_r*100:.2f}%)")
+            elif tp_pct > 0 and pnl_r >= tp_pct:
+                signal = TradeSignal("sell", position_qty, f"tp_triggered(+{pnl_r*100:.2f}%)")
+        elif position_qty < 0 and entry_price > 0 and cfg.strategy_name != "ping_pong_demo":
+            trough_price = bar.close if trough_price <= 0 else min(trough_price, bar.close)
+            pnl_r = (entry_price - bar.close) / entry_price
+            bounce_r = (
+                ((bar.close - trough_price) / trough_price) if trough_price > 0 else Decimal("0")
+            )
+            if sl_pct > 0 and pnl_r <= -sl_pct:
+                signal = TradeSignal("buy", abs(position_qty), f"sl_triggered({pnl_r*100:.2f}%)")
+            elif (
+                trail_pct > 0
+                and trough_price <= entry_price * (Decimal("1") - trail_arm_pct)
+                and bounce_r >= trail_pct
+            ):
+                signal = TradeSignal(
+                    "buy", abs(position_qty), f"trailing_stop(-{bounce_r*100:.2f}%)"
+                )
+            elif tp_pct > 0 and pnl_r >= tp_pct:
+                signal = TradeSignal("buy", abs(position_qty), f"tp_triggered(+{pnl_r*100:.2f}%)")
+
+        if signal is None:
+            if position_qty == 0 and cooldown > 0:
+                signal = TradeSignal(None, Decimal("0"), "cooldown_after_sl")
+            else:
+                signal = strategy.evaluate(
+                    price_history=closes,
+                    current_position_qty=position_qty,
+                    params=params,
+                )
 
         if signal.side == "buy" and signal.qty > 0:
             fill_price = (bar.close * (Decimal("1") + cfg.slippage_bps / _BPS)).quantize(
                 Decimal("0.01"), rounding=ROUND_HALF_UP
             )
-            notional = signal.qty * fill_price
-            ex_fee = notional * cfg.exchange_fee_bps / _BPS
-            plat_fee = notional * cfg.platform_fee_bps / _BPS
-            req_margin = (notional / Decimal(lev)) if cfg.market_type == "perp" else notional
-            total_cost = req_margin + ex_fee + plat_fee
-            if cash >= total_cost:
-                cash -= total_cost
-                margin_used += req_margin if cfg.market_type == "perp" else Decimal("0")
-                if position_qty <= 0:
-                    entry_time = bar.time
-                    entry_price = fill_price
-                    position_qty = signal.qty
-                else:
-                    # Layered entry (grid / DCA): track the weighted-average entry price
-                    entry_price = (entry_price * position_qty + fill_price * signal.qty) / (
-                        position_qty + signal.qty
-                    )
-                    position_qty += signal.qty
-                params["_runtime_entry_price"] = str(entry_price)
-                total_exchange_fees += ex_fee
-                total_platform_fees += plat_fee
-            else:
-                skipped_buys_insufficient_cash += 1
-
-        elif signal.side == "sell" and position_qty > 0:
-            sell_qty = min(signal.qty, position_qty)
-            fill_price = (bar.close * (Decimal("1") - cfg.slippage_bps / _BPS)).quantize(
-                Decimal("0.01"), rounding=ROUND_HALF_UP
-            )
-            notional = sell_qty * fill_price
-            ex_fee = notional * cfg.exchange_fee_bps / _BPS
-            plat_fee = notional * cfg.platform_fee_bps / _BPS
-            gross_pnl = (fill_price - entry_price) * sell_qty
-            if cfg.market_type == "perp":
-                close_ratio = sell_qty / position_qty
+            if position_qty < 0:
+                # Cover short position
+                cover_qty = min(signal.qty, abs(position_qty))
+                notional = cover_qty * fill_price
+                ex_fee = notional * cfg.exchange_fee_bps / _BPS
+                plat_fee = notional * cfg.platform_fee_bps / _BPS
+                gross_pnl = (entry_price - fill_price) * cover_qty
+                close_ratio = cover_qty / abs(position_qty)
                 released_margin = margin_used * close_ratio
                 margin_used -= released_margin
                 cash += released_margin + gross_pnl - ex_fee - plat_fee
+                total_exchange_fees += ex_fee
+                total_platform_fees += plat_fee
+                roundtrip_fees = (
+                    (entry_price * cover_qty * (cfg.exchange_fee_bps + cfg.platform_fee_bps) / _BPS)
+                    + ex_fee
+                    + plat_fee
+                )
+                net_pnl = gross_pnl - roundtrip_fees
+                trades.append(
+                    {
+                        "entry_time": entry_time,
+                        "exit_time": bar.time,
+                        "side": "short",
+                        "qty": float(cover_qty),
+                        "entry_price": float(entry_price),
+                        "exit_price": float(fill_price),
+                        "net_pnl_usd": round(float(net_pnl), 4),
+                        "fees_usd": round(float(roundtrip_fees), 4),
+                        "reason": signal.reason,
+                    }
+                )
+                position_qty += cover_qty
+                if position_qty >= Decimal("-1e-9"):
+                    position_qty = Decimal("0")
+                    margin_used = Decimal("0")
+                    entry_price = Decimal("0")
+                    trough_price = Decimal("0")
+                    anchored_order_qty = None
+                    params.pop("_runtime_entry_price", None)
+                    if signal.reason.startswith("sl_triggered"):
+                        cooldown = 6
             else:
-                cash += notional - ex_fee - plat_fee
-            total_exchange_fees += ex_fee
-            total_platform_fees += plat_fee
+                notional = signal.qty * fill_price
+                ex_fee = notional * cfg.exchange_fee_bps / _BPS
+                plat_fee = notional * cfg.platform_fee_bps / _BPS
+                req_margin = (notional / Decimal(lev)) if cfg.market_type == "perp" else notional
+                total_cost = req_margin + ex_fee + plat_fee
+                if cash >= total_cost:
+                    cash -= total_cost
+                    margin_used += req_margin if cfg.market_type == "perp" else Decimal("0")
+                    if position_qty <= 0:
+                        entry_time = bar.time
+                        entry_price = fill_price
+                        position_qty = signal.qty
+                        peak_price = fill_price
+                    else:
+                        entry_price = (entry_price * position_qty + fill_price * signal.qty) / (
+                            position_qty + signal.qty
+                        )
+                        position_qty += signal.qty
+                        peak_price = max(peak_price, fill_price)
+                    params["_runtime_entry_price"] = str(entry_price)
+                    total_exchange_fees += ex_fee
+                    total_platform_fees += plat_fee
+                else:
+                    skipped_buys_insufficient_cash += 1
 
-            roundtrip_fees = (
-                (entry_price * sell_qty * (cfg.exchange_fee_bps + cfg.platform_fee_bps) / _BPS)
-                + ex_fee
-                + plat_fee
+        elif signal.side == "sell" and signal.qty > 0:
+            fill_price = (bar.close * (Decimal("1") - cfg.slippage_bps / _BPS)).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
             )
-            net_pnl = gross_pnl - roundtrip_fees
-            trades.append(
-                {
-                    "entry_time": entry_time,
-                    "exit_time": bar.time,
-                    "side": "long",
-                    "qty": float(sell_qty),
-                    "entry_price": float(entry_price),
-                    "exit_price": float(fill_price),
-                    "net_pnl_usd": round(float(net_pnl), 4),
-                    "fees_usd": round(float(roundtrip_fees), 4),
-                    "reason": signal.reason,
-                }
-            )
-            position_qty -= sell_qty
-            if position_qty <= 0:
-                position_qty = Decimal("0")
-                margin_used = Decimal("0")
-                entry_price = Decimal("0")
-                anchored_order_qty = None
-                params.pop("_runtime_entry_price", None)
+            if position_qty > 0:
+                sell_qty = min(signal.qty, position_qty)
+                notional = sell_qty * fill_price
+                ex_fee = notional * cfg.exchange_fee_bps / _BPS
+                plat_fee = notional * cfg.platform_fee_bps / _BPS
+                gross_pnl = (fill_price - entry_price) * sell_qty
+                if cfg.market_type == "perp":
+                    close_ratio = sell_qty / position_qty
+                    released_margin = margin_used * close_ratio
+                    margin_used -= released_margin
+                    cash += released_margin + gross_pnl - ex_fee - plat_fee
+                else:
+                    cash += notional - ex_fee - plat_fee
+                total_exchange_fees += ex_fee
+                total_platform_fees += plat_fee
+
+                roundtrip_fees = (
+                    (entry_price * sell_qty * (cfg.exchange_fee_bps + cfg.platform_fee_bps) / _BPS)
+                    + ex_fee
+                    + plat_fee
+                )
+                net_pnl = gross_pnl - roundtrip_fees
+                trades.append(
+                    {
+                        "entry_time": entry_time,
+                        "exit_time": bar.time,
+                        "side": "long",
+                        "qty": float(sell_qty),
+                        "entry_price": float(entry_price),
+                        "exit_price": float(fill_price),
+                        "net_pnl_usd": round(float(net_pnl), 4),
+                        "fees_usd": round(float(roundtrip_fees), 4),
+                        "reason": signal.reason,
+                    }
+                )
+                position_qty -= sell_qty
+                if position_qty <= Decimal("1e-9"):
+                    position_qty = Decimal("0")
+                    margin_used = Decimal("0")
+                    entry_price = Decimal("0")
+                    peak_price = Decimal("0")
+                    anchored_order_qty = None
+                    params.pop("_runtime_entry_price", None)
+                    if signal.reason.startswith("sl_triggered"):
+                        cooldown = 6
+            elif cfg.market_type == "perp":
+                # Open or add short position on Perp
+                notional = signal.qty * fill_price
+                ex_fee = notional * cfg.exchange_fee_bps / _BPS
+                plat_fee = notional * cfg.platform_fee_bps / _BPS
+                req_margin = notional / Decimal(lev)
+                total_cost = req_margin + ex_fee + plat_fee
+                if cash >= total_cost:
+                    cash -= total_cost
+                    margin_used += req_margin
+                    if position_qty == 0:
+                        entry_time = bar.time
+                        entry_price = fill_price
+                        position_qty = -signal.qty
+                        trough_price = fill_price
+                    else:
+                        abs_pos = abs(position_qty)
+                        entry_price = (entry_price * abs_pos + fill_price * signal.qty) / (
+                            abs_pos + signal.qty
+                        )
+                        position_qty -= signal.qty
+                        trough_price = min(trough_price, fill_price)
+                    params["_runtime_entry_price"] = str(entry_price)
+                    total_exchange_fees += ex_fee
+                    total_platform_fees += plat_fee
+                else:
+                    skipped_buys_insufficient_cash += 1
 
         if cfg.market_type == "perp":
             equity = (
                 cash + margin_used + (bar.close - entry_price) * position_qty
-                if position_qty > 0
+                if position_qty != 0
                 else cash
             )
-            if position_qty > 0 and equity <= 0:
+            if position_qty != 0 and equity <= 0:
                 liquidations += 1
                 cash = Decimal("0")
                 margin_used = Decimal("0")
                 position_qty = Decimal("0")
                 entry_price = Decimal("0")
+                peak_price = Decimal("0")
+                trough_price = Decimal("0")
                 anchored_order_qty = None
                 params.pop("_runtime_entry_price", None)
                 equity = Decimal("0")
@@ -310,6 +460,8 @@ def _simulate_slice(
         "max_drawdown_pct": round(max_drawdown_pct, 3),
         "sharpe_ratio": round(sharpe, 2),
         "total_trades": len(trades),
+        "long_trades": sum(1 for tr in trades if tr["side"] == "long"),
+        "short_trades": sum(1 for tr in trades if tr["side"] == "short"),
         "win_rate_pct": round(win_rate_pct, 2),
         "profit_factor": round(profit_factor, 2),
         "exchange_fees_usd": round(float(total_exchange_fees), 4),

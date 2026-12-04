@@ -79,58 +79,67 @@ async def list_strategies() -> list[StrategyCatalogItem]:
     return [
         StrategyCatalogItem(
             name="simple_momentum",
-            title="BTC Momentum Alpha",
+            title="BTC Dual-Mode Momentum Alpha",
             category="Trend",
-            description="Deterministic EMA crossover engine with hard risk firewall.",
+            description=(
+                "V3 EMA12/34/72 + 20-bar breakout core: longs bull breakouts, shorts bear "
+                "breakdowns on Perp, and protects Spot capital in cash during downtrends."
+            ),
             apr_30d="+42.8%",
             max_drawdown="-4.1%",
             sharpe_ratio="2.4",
             default_symbol="BTC/USDT",
-            default_params={"order_qty": "0.02", "short_window": 3, "long_window": 6},
+            default_params={"order_pct_equity": "20", "order_qty": "0.005"},
             sparkline=[100, 102, 101.5, 105, 108, 107, 112, 116, 115, 121, 126, 132],
         ),
         StrategyCatalogItem(
             name="rsi_mean_reversion",
-            title="RSI Mean Reversion Alpha",
+            title="Regime-Filtered RSI + BB Alpha",
             category="Trend",
-            description="Buys oversold dips (RSI<=35) and exits overbought spikes (RSI>=65).",
+            description=(
+                "V3 Wilder RSI + Bollinger Z-Score core: buys confirmed oversold hooks and "
+                "shorts bear rallies on Perp with hard TP/SL/trailing guardrails."
+            ),
             apr_30d="+36.5%",
             max_drawdown="-3.4%",
             sharpe_ratio="2.2",
             default_symbol="SOL/USDT",
-            default_params={"order_qty": "2.0", "rsi_period": 14, "oversold": 35, "overbought": 65},
+            default_params={"order_pct_equity": "20", "rsi_period": 14, "order_qty": "1.5"},
             sparkline=[100, 99, 102, 104, 103, 107, 110, 109, 114, 117, 120, 124],
         ),
         StrategyCatalogItem(
             name="grid_neutral",
-            title="Adaptive Range Grid Neutral",
+            title="Adaptive Two-Way Range Grid",
             category="Grid",
             description=(
-                "Captures sideways oscillation by scaling buys lower and selling upper grid bands."
+                "V3 fixed-anchor 1.5% spacing grid: harvests sideways oscillation, pauses long "
+                "exposure in bear regimes, and flips to short-grid mode on Perp."
             ),
             apr_30d="+31.2%",
             max_drawdown="-2.6%",
             sharpe_ratio="2.6",
             default_symbol="ETH/USDT",
-            default_params={"order_qty": "0.15", "grid_levels": 8, "band_pct": 6},
+            default_params={"order_pct_equity": "15", "order_qty": "0.08", "step_pct": "0.015"},
             sparkline=[100, 101.5, 100.8, 103, 102.4, 105.2, 104.9, 108, 109.5, 112, 114, 117],
         ),
         StrategyCatalogItem(
             name="dca_smart",
-            title="Smart Dip DCA Accumulator",
+            title="Trend-Gated Smart DCA",
             category="DCA",
             description=(
-                "Scales into pullbacks across safety layers and exits the bag on target bounce."
+                "V3 trend-gated accumulator: scales up to 3 layers on pullbacks in bull regimes "
+                "(or bounces in Perp bear regimes) with strict 3% SL protection."
             ),
             apr_30d="+38.9%",
             max_drawdown="-5.2%",
             sharpe_ratio="2.0",
-            default_symbol="BTC/USDT",
+            default_symbol="BNB/USDT",
             default_params={
-                "order_qty": "0.015",
-                "step_drop_pct": "2.0",
-                "take_profit_pct": "3.5",
-                "max_layers": 4,
+                "order_pct_equity": "20",
+                "order_qty": "0.3",
+                "step_drop_pct": "1.6",
+                "take_profit_pct": "2.8",
+                "max_layers": 3,
             },
             sparkline=[100, 98, 96.5, 99, 102, 101, 105, 108, 106.5, 111, 116, 122],
         ),

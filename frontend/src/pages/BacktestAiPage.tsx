@@ -68,11 +68,11 @@ export function BacktestAiPage({
   const [strategyName, setStrategyName] = useState("simple_momentum");
   const [symbol, setSymbol] = useState("BTC/USDT");
   const [marketType, setMarketType] = useState<"spot" | "perp">("spot");
-  const [timeframe, setTimeframe] = useState<"15m" | "30m" | "1h">("15m");
-  const [lookbackDays, setLookbackDays] = useState<number>(7);
-  const [leverage, setLeverage] = useState<number>(3);
+  const [timeframe, setTimeframe] = useState<"15m" | "30m" | "1h" | "4h">("15m");
+  const [lookbackDays, setLookbackDays] = useState<number>(30);
+  const [leverage, setLeverage] = useState<number>(2);
   const [sizingMode, setSizingMode] = useState<"pct" | "qty">("pct");
-  const [orderPct, setOrderPct] = useState("25");
+  const [orderPct, setOrderPct] = useState("20");
   const [initialCapital, setInitialCapital] = useState("10000");
   const [orderQty, setOrderQty] = useState("0.005");
   const [exFeeBps, setExFeeBps] = useState("4");
@@ -239,12 +239,13 @@ export function BacktestAiPage({
                   </select>
                   <select
                     value={timeframe}
-                    onChange={(e) => setTimeframe(e.target.value as "15m" | "30m" | "1h")}
+                    onChange={(e) => setTimeframe(e.target.value as "15m" | "30m" | "1h" | "4h")}
                     className="w-full px-1.5 py-2 rounded-xl bg-[#0b0e14] border border-[#24304a]"
                   >
                     <option value="15m">15m</option>
                     <option value="30m">30m</option>
                     <option value="1h">1h</option>
+                    <option value="4h">4h</option>
                   </select>
                   <select
                     value={lookbackDays}
@@ -255,6 +256,7 @@ export function BacktestAiPage({
                     <option value={7}>7D</option>
                     <option value={14}>14D</option>
                     <option value={30}>30D</option>
+                    <option value={90}>90D</option>
                   </select>
                 </div>
               </div>
@@ -441,27 +443,41 @@ export function BacktestAiPage({
                 <table className="w-full text-left text-xs tabular-nums">
                   <thead>
                     <tr className="text-slate-400 border-b border-[#1f283d]">
-                      <th className="py-2 pr-4">Entry</th>
-                      <th className="py-2 pr-4">Exit</th>
-                      <th className="py-2 pr-4">Qty</th>
-                      <th className="py-2 pr-4">Entry px</th>
-                      <th className="py-2 pr-4">Exit px</th>
-                      <th className="py-2 pr-4">Net PnL</th>
-                      <th className="py-2">Fees</th>
+                      <th className="py-2 pr-3">Side</th>
+                      <th className="py-2 pr-3">Entry</th>
+                      <th className="py-2 pr-3">Exit</th>
+                      <th className="py-2 pr-3">Qty</th>
+                      <th className="py-2 pr-3">Entry px</th>
+                      <th className="py-2 pr-3">Exit px</th>
+                      <th className="py-2 pr-3">Net PnL</th>
+                      <th className="py-2 pr-3">Fees</th>
+                      <th className="py-2">Reason</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#1a2235]">
                     {displayedRun.trades.slice(-30).map((tr, i) => (
                       <tr key={i}>
-                        <td className="py-2 pr-4">{new Date(tr.entry_time * 1000).toLocaleString()}</td>
-                        <td className="py-2 pr-4">{new Date(tr.exit_time * 1000).toLocaleString()}</td>
-                        <td className="py-2 pr-4">{tr.qty}</td>
-                        <td className="py-2 pr-4">{tr.entry_price}</td>
-                        <td className="py-2 pr-4">{tr.exit_price}</td>
-                        <td className={`py-2 pr-4 ${tr.net_pnl_usd >= 0 ? "text-emerald-300" : "text-rose-300"}`}>
+                        <td className="py-2 pr-3">
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                              tr.side === "short"
+                                ? "bg-rose-500/15 text-rose-300"
+                                : "bg-emerald-500/15 text-emerald-300"
+                            }`}
+                          >
+                            {tr.side || "long"}
+                          </span>
+                        </td>
+                        <td className="py-2 pr-3">{new Date(tr.entry_time * 1000).toLocaleString()}</td>
+                        <td className="py-2 pr-3">{new Date(tr.exit_time * 1000).toLocaleString()}</td>
+                        <td className="py-2 pr-3">{tr.qty}</td>
+                        <td className="py-2 pr-3">{tr.entry_price}</td>
+                        <td className="py-2 pr-3">{tr.exit_price}</td>
+                        <td className={`py-2 pr-3 ${tr.net_pnl_usd >= 0 ? "text-emerald-300" : "text-rose-300"}`}>
                           {tr.net_pnl_usd}
                         </td>
-                        <td className="py-2">{tr.fees_usd}</td>
+                        <td className="py-2 pr-3">{tr.fees_usd}</td>
+                        <td className="py-2 font-mono text-[11px] text-slate-400">{tr.reason}</td>
                       </tr>
                     ))}
                   </tbody>

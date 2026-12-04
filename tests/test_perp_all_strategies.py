@@ -331,3 +331,99 @@ async def test_perp_execution_all_4_strategies_and_position_isolation(perp_env) 
     assert tb.status_code == 200
     assert tb.json()["is_balanced"] is True
     assert Decimal(tb.json()["discrepancy"]) == Decimal("0")
+
+
+async def test_v3_two_way_perp_short_backtest_and_live_short_tpsl(perp_env) -> None:
+    """Verify V3 strategies open/close Perp shorts in downtrends and short TP/SL guardrails fire."""
+    from cryptoagent.modules.backtest.engine import BacktestConfig, run_backtest_with_oos
+    from cryptoagent.modules.market_data.hub import CandleBar
+
+    # 1. Synthetic downtrend (140 bars dropping steadily) -> V3 Perp shorts & profits
+    bars: list[CandleBar] = []
+    px = Decimal("60000")
+    for i in range(140):
+        px = (px * Decimal("0.996")).quantize(Decimal("0.01"))
+        bars.append(
+            CandleBar(
+                time=1700000000 + i * 3600,
+                open=px,
+                high=px,
+                low=px,
+                close=px,
+                volume=Decimal("100"),
+            )
+        )
+    out = run_backtest_with_oos(
+        bars,
+        BacktestConfig(
+            strategy_name="simple_momentum",
+            symbol="BTC/USDT",
+            market_type="perp",
+            timeframe="1h",
+            initial_capital=Decimal("10000"),
+            params={"order_pct_equity": "20"},
+            leverage=2,
+            lookback_days=6,
+        ),
+    )
+    assert out.metrics["short_trades"] >= 1
+    assert out.metrics["total_return_pct"] > 0
+
+    # 2. Live ExecutionEngine Perp Short + Short TP guardrail cover
+    client, _state, app = perp_env
+    user = await _reg_login_admin(client, app, "perp_short_tp@example.com")
+    h = {"Authorization": f"Bearer {user['access_token']}"}
+    key = await client.post(
+        "/api/v1/keys/bind",
+        json={
+            "exchange": "binance",
+            "api_key": "perp_short_key",
+            "api_secret": "perp_short_sec",
+            "is_testnet": True,
+            "adapter_mode": "paper",
+        },
+        headers=h,
+    )
+    assert key.status_code == 201
+    bot = (
+        await client.post(
+            "/api/v1/bots",
+            json={
+                "exchange_account_id": key.json()["id"],
+                "strategy_name": "simple_momentum",
+                "symbol": "BTC/USDT",
+                "market_type": "perp",
+                "mode": "paper",
+                "params_json": {"order_qty": "0.02"},
+                "risk_config_json": {
+                    "max_order_notional": "10000",
+                    "leverage": 2,
+                    "take_profit_pct": "5.0",
+                    "stop_loss_pct": "3.0",
+                },
+            },
+            headers=h,
+        )
+    ).json()
+    await client.post(f"/api/v1/bots/{bot['id']}/start", headers=h)
+
+    # Open short via force_side="sell"
+    t_short = await client.post(
+        f"/api/v1/bots/{bot['id']}/trigger-tick",
+        json={"force_side": "sell", "force_qty": "0.02"},
+        headers=h,
+    )
+    assert t_short.status_code == 200 and t_short.json()["executed"] is True
+    pos_s = await client.get(f"/api/v1/bots/{bot['id']}/position", headers=h)
+    assert Decimal(pos_s.json()["position_qty"]) == Decimal("-0.02000000")
+
+    # Drop price 6% -> Short TP triggers buy-to-cover back to 0
+    hub = app.state.container.market_hub
+    hub._prices["BTC/USDT"] = (hub.get_price("BTC/USDT") * Decimal("0.94")).quantize(
+        Decimal("0.01")
+    )
+    t_tp = await client.post(f"/api/v1/bots/{bot['id']}/trigger-tick", headers=h)
+    assert t_tp.status_code == 200 and t_tp.json()["executed"] is True
+    assert t_tp.json()["reason"].startswith("tp_triggered")
+    pos_flat = await client.get(f"/api/v1/bots/{bot['id']}/position", headers=h)
+    assert Decimal(pos_flat.json()["position_qty"]) == Decimal("0")

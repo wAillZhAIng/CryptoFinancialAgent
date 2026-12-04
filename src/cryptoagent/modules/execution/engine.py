@@ -304,54 +304,97 @@ class ExecutionEngine:
         mark_price: Decimal,
         position_qty: Decimal,
     ) -> TradeSignal | None:
-        if position_qty <= 0 or mark_price <= 0:
+        if position_qty == 0 or mark_price <= 0:
             return None
 
         params = dict(bot.params_json or {})
         entry_price = Decimal(str(params.get("_runtime_entry_price", 0) or 0))
-        peak_price = Decimal(str(params.get("_runtime_peak_price", 0) or 0))
-        changed = False
-        if entry_price <= 0:
-            entry_price = mark_price
-            peak_price = mark_price
-            params["_runtime_entry_price"] = str(entry_price)
-            params["_runtime_peak_price"] = str(peak_price)
-            changed = True
-        elif mark_price > peak_price:
-            peak_price = mark_price
-            params["_runtime_peak_price"] = str(peak_price)
-            changed = True
-        if changed:
-            bot.params_json = params
-
         risk = bot.risk_config_json or {}
         tp_pct = Decimal(str(risk.get("take_profit_pct", 0) or 0))
         sl_pct = Decimal(str(risk.get("stop_loss_pct", 0) or 0))
         trail_pct = Decimal(str(risk.get("trailing_stop_pct", 0) or 0))
 
-        pnl_pct = ((mark_price - entry_price) / entry_price) * Decimal("100")
-        drawdown_from_peak = (
-            ((peak_price - mark_price) / peak_price) * Decimal("100")
-            if peak_price > 0
+        if position_qty > 0:
+            peak_price = Decimal(str(params.get("_runtime_peak_price", 0) or 0))
+            changed = False
+            if entry_price <= 0:
+                entry_price = mark_price
+                peak_price = mark_price
+                params["_runtime_entry_price"] = str(entry_price)
+                params["_runtime_peak_price"] = str(peak_price)
+                changed = True
+            elif mark_price > peak_price:
+                peak_price = mark_price
+                params["_runtime_peak_price"] = str(peak_price)
+                changed = True
+            if changed:
+                bot.params_json = params
+
+            pnl_pct = ((mark_price - entry_price) / entry_price) * Decimal("100")
+            drawdown_from_peak = (
+                ((peak_price - mark_price) / peak_price) * Decimal("100")
+                if peak_price > 0
+                else Decimal("0")
+            )
+            if sl_pct > 0 and pnl_pct <= -sl_pct:
+                return TradeSignal(
+                    side="sell",
+                    qty=position_qty,
+                    reason=f"sl_triggered({pnl_pct:.2f}%<=-{sl_pct}%)",
+                )
+            if trail_pct > 0 and peak_price > entry_price and drawdown_from_peak >= trail_pct:
+                return TradeSignal(
+                    side="sell",
+                    qty=position_qty,
+                    reason=f"trailing_stop_triggered(-{drawdown_from_peak:.2f}%_from_peak)",
+                )
+            if tp_pct > 0 and pnl_pct >= tp_pct:
+                return TradeSignal(
+                    side="sell",
+                    qty=position_qty,
+                    reason=f"tp_triggered(+{pnl_pct:.2f}%>={tp_pct}%)",
+                )
+            return None
+
+        # Short position (Perp)
+        trough_price = Decimal(str(params.get("_runtime_trough_price", 0) or 0))
+        changed = False
+        if entry_price <= 0:
+            entry_price = mark_price
+            trough_price = mark_price
+            params["_runtime_entry_price"] = str(entry_price)
+            params["_runtime_trough_price"] = str(trough_price)
+            changed = True
+        elif trough_price <= 0 or mark_price < trough_price:
+            trough_price = mark_price
+            params["_runtime_trough_price"] = str(trough_price)
+            changed = True
+        if changed:
+            bot.params_json = params
+
+        pnl_pct = ((entry_price - mark_price) / entry_price) * Decimal("100")
+        bounce_from_trough = (
+            ((mark_price - trough_price) / trough_price) * Decimal("100")
+            if trough_price > 0
             else Decimal("0")
         )
-
+        abs_qty = abs(position_qty)
         if sl_pct > 0 and pnl_pct <= -sl_pct:
             return TradeSignal(
-                side="sell",
-                qty=position_qty,
+                side="buy",
+                qty=abs_qty,
                 reason=f"sl_triggered({pnl_pct:.2f}%<=-{sl_pct}%)",
             )
-        if trail_pct > 0 and peak_price > entry_price and drawdown_from_peak >= trail_pct:
+        if trail_pct > 0 and trough_price < entry_price and bounce_from_trough >= trail_pct:
             return TradeSignal(
-                side="sell",
-                qty=position_qty,
-                reason=f"trailing_stop_triggered(-{drawdown_from_peak:.2f}%_from_peak)",
+                side="buy",
+                qty=abs_qty,
+                reason=f"trailing_stop_triggered(-{bounce_from_trough:.2f}%_from_trough)",
             )
         if tp_pct > 0 and pnl_pct >= tp_pct:
             return TradeSignal(
-                side="sell",
-                qty=position_qty,
+                side="buy",
+                qty=abs_qty,
                 reason=f"tp_triggered(+{pnl_pct:.2f}%>={tp_pct}%)",
             )
         return None
@@ -400,6 +443,9 @@ class ExecutionEngine:
                 signal = guard_signal
             else:
                 eval_params = dict(bot.params_json or {})
+                eval_params["_market_type"] = bot.market_type
+                if position_qty == 0 and not eval_params.get("_runtime_grid_anchor"):
+                    eval_params["_runtime_grid_anchor"] = str(mark_price)
                 order_pct = Decimal(str(eval_params.get("order_pct_equity", 0) or 0))
                 if order_pct > 0 and mark_price > 0:
                     risk_cfg = bot.risk_config_json or {}
@@ -595,26 +641,52 @@ class ExecutionEngine:
             broker_id=broker_id,
         )
 
-        # 5. Update runtime entry & peak price tracking for TP / SL / Trailing Stop
+        # 5. Update runtime entry, peak, trough & grid anchor tracking for Long & Short TP/SL
         if result.filled_qty > 0:
             fill_px = result.avg_fill_price if result.avg_fill_price > 0 else mark_price
             updated_params = dict(bot.params_json or {})
             prev_entry = Decimal(str(updated_params.get("_runtime_entry_price", 0) or 0))
             prev_peak = Decimal(str(updated_params.get("_runtime_peak_price", 0) or 0))
+            prev_trough = Decimal(str(updated_params.get("_runtime_trough_price", 0) or 0))
             if signal.side == "buy":
-                new_qty = max(Decimal("0"), position_qty) + result.filled_qty
-                if position_qty > 0 and prev_entry > 0:
-                    avg_entry = (
-                        (position_qty * prev_entry) + (result.filled_qty * fill_px)
-                    ) / new_qty
+                if position_qty < 0:
+                    if result.filled_qty >= abs(position_qty):
+                        updated_params["_runtime_entry_price"] = "0"
+                        updated_params["_runtime_trough_price"] = "0"
                 else:
-                    avg_entry = fill_px
-                updated_params["_runtime_entry_price"] = str(avg_entry.quantize(Decimal("0.01")))
-                updated_params["_runtime_peak_price"] = str(max(prev_peak, fill_px))
+                    new_qty = position_qty + result.filled_qty
+                    if position_qty > 0 and prev_entry > 0:
+                        avg_entry = (
+                            (position_qty * prev_entry) + (result.filled_qty * fill_px)
+                        ) / new_qty
+                    else:
+                        avg_entry = fill_px
+                        updated_params.setdefault("_runtime_grid_anchor", str(fill_px))
+                    updated_params["_runtime_entry_price"] = str(
+                        avg_entry.quantize(Decimal("0.01"))
+                    )
+                    updated_params["_runtime_peak_price"] = str(max(prev_peak, fill_px))
             elif signal.side == "sell":
-                if result.filled_qty >= position_qty:
-                    updated_params["_runtime_entry_price"] = "0"
-                    updated_params["_runtime_peak_price"] = "0"
+                if position_qty > 0:
+                    if result.filled_qty >= position_qty:
+                        updated_params["_runtime_entry_price"] = "0"
+                        updated_params["_runtime_peak_price"] = "0"
+                elif bot.market_type == "perp":
+                    abs_pos = abs(position_qty)
+                    new_abs = abs_pos + result.filled_qty
+                    if abs_pos > 0 and prev_entry > 0:
+                        avg_entry = (
+                            (abs_pos * prev_entry) + (result.filled_qty * fill_px)
+                        ) / new_abs
+                    else:
+                        avg_entry = fill_px
+                        updated_params.setdefault("_runtime_grid_anchor", str(fill_px))
+                    updated_params["_runtime_entry_price"] = str(
+                        avg_entry.quantize(Decimal("0.01"))
+                    )
+                    updated_params["_runtime_trough_price"] = str(
+                        fill_px if prev_trough <= 0 else min(prev_trough, fill_px)
+                    )
             bot.params_json = updated_params
 
         await session.commit()

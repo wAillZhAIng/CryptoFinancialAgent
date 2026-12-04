@@ -1,7 +1,8 @@
-"""Strategy base interface and built-in deterministic baseline strategies."""
+"""Strategy base interface and V3 regime-adaptive two-way quant strategies."""
 
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from decimal import Decimal
@@ -13,6 +14,87 @@ class TradeSignal:
     side: str | None  # "buy" | "sell" | None (hold)
     qty: Decimal
     reason: str
+
+
+# Default per-strategy risk guardrails (used by BacktestEngine; overridable via risk_config_json)
+STRATEGY_DEFAULT_RISK: dict[str, dict[str, Decimal]] = {
+    "simple_momentum": {
+        "take_profit_pct": Decimal("8.0"),
+        "stop_loss_pct": Decimal("2.5"),
+        "trailing_stop_pct": Decimal("1.8"),
+        "trailing_arm_pct": Decimal("1.5"),
+    },
+    "rsi_mean_reversion": {
+        "take_profit_pct": Decimal("3.5"),
+        "stop_loss_pct": Decimal("2.0"),
+        "trailing_stop_pct": Decimal("1.2"),
+        "trailing_arm_pct": Decimal("1.2"),
+    },
+    "grid_neutral": {
+        "take_profit_pct": Decimal("6.0"),
+        "stop_loss_pct": Decimal("3.5"),
+        "trailing_stop_pct": Decimal("1.5"),
+        "trailing_arm_pct": Decimal("1.8"),
+    },
+    "dca_smart": {
+        "take_profit_pct": Decimal("4.5"),
+        "stop_loss_pct": Decimal("3.0"),
+        "trailing_stop_pct": Decimal("1.5"),
+        "trailing_arm_pct": Decimal("1.5"),
+    },
+}
+
+
+def _ema_series(vals: list[float], span: int) -> list[float]:
+    if not vals:
+        return []
+    k = 2.0 / (span + 1.0)
+    out = [vals[0]]
+    for v in vals[1:]:
+        out.append(v * k + out[-1] * (1.0 - k))
+    return out
+
+
+def _wilder_rsi(vals: list[float], period: int = 14) -> tuple[float | None, float | None]:
+    if len(vals) < period + 2:
+        return None, None
+    gains = [max(0.0, vals[i] - vals[i - 1]) for i in range(1, len(vals))]
+    losses = [max(0.0, vals[i - 1] - vals[i]) for i in range(1, len(vals))]
+    ag = sum(gains[:period]) / period
+    al = sum(losses[:period]) / period
+    rsis: list[float] = []
+    for i in range(period, len(gains)):
+        ag = (ag * (period - 1) + gains[i]) / period
+        al = (al * (period - 1) + losses[i]) / period
+        rsis.append(100.0 if al == 0 else 100.0 - 100.0 / (1.0 + ag / al))
+    if len(rsis) < 2:
+        return None, None
+    return rsis[-2], rsis[-1]
+
+
+def _macro_context(closes: list[float]) -> dict[str, Any]:
+    px = closes[-1]
+    e_fast = _ema_series(closes[-80:], 12)
+    e_slow = _ema_series(closes[-80:], 34)
+    e_macro = _ema_series(closes[-120:], 72)
+    f1 = e_fast[-1]
+    s1 = e_slow[-1]
+    m0 = e_macro[max(0, len(e_macro) - 10)]
+    m1 = e_macro[-1]
+    macro_slope = ((m1 - m0) / m0 * 100.0) if m0 > 0 else 0.0
+    trend_gap = ((f1 - s1) / s1 * 100.0) if s1 > 0 else 0.0
+    bull_trend = px > m1 and f1 > s1 and macro_slope > 0.25 and trend_gap > 0.25
+    bear_trend = px < m1 and f1 < s1 and macro_slope < -0.25 and trend_gap < -0.25
+    return {
+        "px": px,
+        "f1": f1,
+        "s1": s1,
+        "m1": m1,
+        "macro_slope": macro_slope,
+        "trend_gap": trend_gap,
+        "bull_trend": bull_trend,
+        "bear_trend": bear_trend,
+    }
 
 
 class BaseStrategy(ABC):
@@ -30,7 +112,7 @@ class BaseStrategy(ABC):
 
 
 class SimpleMomentumStrategy(BaseStrategy):
-    """Short-vs-long moving average crossover baseline strategy."""
+    """V3 Dual-Mode Trend Breakout: EMA12/34/72 + 20-bar breakout (Long bull, Perp Short bear)."""
 
     name = "simple_momentum"
 
@@ -41,31 +123,37 @@ class SimpleMomentumStrategy(BaseStrategy):
         current_position_qty: Decimal,
         params: dict[str, Any],
     ) -> TradeSignal:
-        short_w = max(2, int(params.get("short_window", 3)))
-        long_w = max(short_w + 1, int(params.get("long_window", 6)))
         order_qty = Decimal(str(params.get("order_qty", "0.01")))
+        if order_qty <= 0:
+            return TradeSignal(None, Decimal("0"), "invalid_order_qty")
+        if len(price_history) < 75:
+            return TradeSignal(None, Decimal("0"), "warming_up_momentum")
 
-        if len(price_history) < long_w:
-            return TradeSignal(None, Decimal("0"), "warming_up_history")
+        mtype = str(params.get("_market_type", "spot")).lower()
+        closes = [float(p) for p in price_history[-120:]]
+        ctx = _macro_context(closes)
+        px, f1, s1 = ctx["px"], ctx["f1"], ctx["s1"]
+        hi20 = max(closes[-21:-1])
+        lo20 = min(closes[-21:-1])
 
-        short_avg = sum(price_history[-short_w:]) / Decimal(short_w)
-        long_avg = sum(price_history[-long_w:]) / Decimal(long_w)
-
-        if short_avg > long_avg and current_position_qty <= 0:
-            return TradeSignal(
-                "buy", order_qty, f"short_ma({short_avg:.2f})>long_ma({long_avg:.2f})"
-            )
-        if short_avg < long_avg and current_position_qty > 0:
-            return TradeSignal(
-                "sell",
-                min(order_qty, current_position_qty),
-                f"short_ma({short_avg:.2f})<long_ma({long_avg:.2f})",
-            )
-        return TradeSignal(None, Decimal("0"), "no_crossover")
+        if current_position_qty == 0:
+            if ctx["bull_trend"] and px >= hi20 * 0.998:
+                return TradeSignal(
+                    "buy", order_qty, f"mom_bull_breakout(gap={ctx['trend_gap']:+.2f}%)"
+                )
+            if mtype == "perp" and ctx["bear_trend"] and px <= lo20 * 1.002:
+                return TradeSignal(
+                    "sell", order_qty, f"mom_bear_breakdown(gap={ctx['trend_gap']:+.2f}%)"
+                )
+        elif current_position_qty > 0 and f1 < s1 * 0.998:
+            return TradeSignal("sell", current_position_qty, "mom_exit_long")
+        elif current_position_qty < 0 and f1 > s1 * 1.002:
+            return TradeSignal("buy", abs(current_position_qty), "mom_exit_short")
+        return TradeSignal(None, Decimal("0"), "no_trend_signal")
 
 
 class PingPongDemoStrategy(BaseStrategy):
-    """Alternating buy/sell demo strategy ideal for verifying Tailscale SaaS billing & fills."""
+    """Alternating buy/sell demo strategy ideal for verifying SaaS billing & fills."""
 
     name = "ping_pong_demo"
 
@@ -83,7 +171,7 @@ class PingPongDemoStrategy(BaseStrategy):
 
 
 class RsiMeanReversionStrategy(BaseStrategy):
-    """Classic RSI mean-reversion strategy: buy oversold (<35), sell overbought (>65)."""
+    """V3 Regime-Filtered RSI + Bollinger Z-Score: oversold hooks & Perp bear rally shorts."""
 
     name = "rsi_mean_reversion"
 
@@ -95,42 +183,63 @@ class RsiMeanReversionStrategy(BaseStrategy):
         params: dict[str, Any],
     ) -> TradeSignal:
         period = max(4, int(params.get("rsi_period", 14)))
-        oversold = Decimal(str(params.get("oversold", "35")))
-        overbought = Decimal(str(params.get("overbought", "65")))
         order_qty = Decimal(str(params.get("order_qty", "0.02")))
-
-        if len(price_history) < period + 1:
+        if order_qty <= 0:
+            return TradeSignal(None, Decimal("0"), "invalid_order_qty")
+        if len(price_history) < max(75, period + 2):
             return TradeSignal(None, Decimal("0"), "warming_up_rsi")
 
-        window = price_history[-(period + 1) :]
-        gains = Decimal("0")
-        losses = Decimal("0")
-        for i in range(1, len(window)):
-            diff = window[i] - window[i - 1]
-            if diff > 0:
-                gains += diff
-            else:
-                losses += abs(diff)
+        mtype = str(params.get("_market_type", "spot")).lower()
+        closes = [float(p) for p in price_history[-120:]]
+        ctx = _macro_context(closes)
+        px, s1 = ctx["px"], ctx["s1"]
+        r_prev, r_curr = _wilder_rsi(closes[-60:], period)
+        if r_prev is None or r_curr is None:
+            return TradeSignal(None, Decimal("0"), "warming_up_rsi")
 
-        avg_gain = gains / Decimal(period)
-        avg_loss = losses / Decimal(period)
-        rsi = Decimal("100") if avg_loss == 0 else (
-            Decimal("100") - (Decimal("100") / (Decimal("1") + (avg_gain / avg_loss)))
-        )
+        win20 = closes[-20:]
+        mu = sum(win20) / 20.0
+        sd = math.sqrt(sum((x - mu) ** 2 for x in win20) / 20.0)
+        z = (px - mu) / sd if sd > 1e-9 else 0.0
 
-        if rsi <= oversold and current_position_qty <= 0:
-            return TradeSignal("buy", order_qty, f"rsi_oversold({rsi:.1f}<={oversold})")
-        if rsi >= overbought and current_position_qty > 0:
+        if current_position_qty == 0:
+            if (r_prev <= 30.0 and r_curr > r_prev and z <= -1.2) and (
+                not ctx["bear_trend"] or r_prev <= 20.0
+            ):
+                return TradeSignal("buy", order_qty, f"rsi_bb_long(rsi={r_curr:.1f},z={z:.2f})")
+            if (
+                mtype == "perp"
+                and ctx["bear_trend"]
+                and r_prev >= 56.0
+                and r_curr < r_prev
+                and px >= s1 * 0.995
+            ):
+                return TradeSignal(
+                    "sell", order_qty, f"rsi_trend_short(rsi={r_curr:.1f})"
+                )
+            if (
+                mtype == "perp"
+                and not ctx["bull_trend"]
+                and r_prev >= 68.0
+                and r_curr < r_prev
+                and z >= 1.2
+            ):
+                return TradeSignal(
+                    "sell", order_qty, f"rsi_bb_short(rsi={r_curr:.1f},z={z:.2f})"
+                )
+        elif current_position_qty > 0 and (r_curr >= 56.0 or px >= mu * 1.005):
             return TradeSignal(
-                "sell",
-                min(order_qty, current_position_qty),
-                f"rsi_overbought({rsi:.1f}>={overbought})",
+                "sell", current_position_qty, f"rsi_mean_exit_long(rsi={r_curr:.1f})"
             )
-        return TradeSignal(None, Decimal("0"), f"rsi_neutral({rsi:.1f})")
+        elif current_position_qty < 0 and (r_curr <= 38.0 or px <= mu * 0.992):
+            return TradeSignal(
+                "buy", abs(current_position_qty), f"rsi_mean_exit_short(rsi={r_curr:.1f})"
+            )
+        return TradeSignal(None, Decimal("0"), f"rsi_neutral({r_curr:.1f})")
 
 
 class GridNeutralStrategy(BaseStrategy):
-    """Spot/Perp range grid strategy: buys lower grid buckets and sells higher grid buckets."""
+    """V3 Adaptive Fixed-Anchor Grid: range oscillation + bear exit / Perp short-grid mode."""
 
     name = "grid_neutral"
 
@@ -141,43 +250,67 @@ class GridNeutralStrategy(BaseStrategy):
         current_position_qty: Decimal,
         params: dict[str, Any],
     ) -> TradeSignal:
-        if len(price_history) < 3:
+        order_qty = Decimal(str(params.get("order_qty", "0.02")))
+        if order_qty <= 0:
+            return TradeSignal(None, Decimal("0"), "invalid_order_qty")
+        if len(price_history) < 75:
             return TradeSignal(None, Decimal("0"), "warming_up_grid")
 
-        latest = price_history[-1]
-        order_qty = Decimal(str(params.get("order_qty", "0.02")))
-        levels = max(2, min(50, int(params.get("grid_levels", 8))))
+        mtype = str(params.get("_market_type", "spot")).lower()
+        closes = [float(p) for p in price_history[-120:]]
+        ctx = _macro_context(closes)
+        px, f1 = ctx["px"], ctx["f1"]
 
-        cfg_lower = Decimal(str(params.get("lower_price", 0) or 0))
-        cfg_upper = Decimal(str(params.get("upper_price", 0) or 0))
-        if cfg_lower > 0 and cfg_upper > cfg_lower:
-            lower, upper = cfg_lower, cfg_upper
-        else:
-            window = price_history[-min(20, len(price_history)) :]
-            anchor = sum(window) / Decimal(len(window))
-            band_pct = Decimal(str(params.get("band_pct", "6"))) / Decimal("100")
-            lower = anchor * (Decimal("1") - band_pct)
-            upper = anchor * (Decimal("1") + band_pct)
+        step_pct = float(params.get("step_pct", "0.015") or 0.015)
+        if step_pct > 0.2:
+            # Handle percentage input like "1.5" gracefully
+            step_pct = step_pct / 100.0
+        anchor_cfg = float(params.get("_runtime_grid_anchor", 0) or 0)
+        anchor = anchor_cfg if anchor_cfg > 0 else px
+        entry_cfg = float(params.get("_runtime_entry_price", 0) or 0)
+        entry = entry_cfg if entry_cfg > 0 else anchor
+        q_f = float(order_qty)
+        pos_f = float(current_position_qty)
 
-        if latest < lower or latest > upper or upper <= lower:
-            return TradeSignal(None, Decimal("0"), "grid_out_of_range")
+        if ctx["bear_trend"]:
+            if current_position_qty > 0:
+                return TradeSignal("sell", current_position_qty, "grid_bear_exit")
+            if mtype == "perp":
+                if pos_f == 0 and px >= f1 * 1.003:
+                    return TradeSignal("sell", order_qty, "grid_bear_short_l1")
+                if pos_f < 0 and px <= entry * (1.0 - step_pct * 1.2):
+                    return TradeSignal("buy", abs(current_position_qty), "grid_bear_short_tp")
+                if pos_f < 0 and abs(pos_f) < q_f * 2.5 and px >= entry * (1.0 + step_pct):
+                    return TradeSignal("sell", order_qty, "grid_bear_short_add")
+            return TradeSignal(None, Decimal("0"), "grid_bear_pause")
 
-        step = (upper - lower) / Decimal(levels)
-        bucket = int((upper - latest) / step)
-        bucket = max(0, min(levels, bucket))
-        target_qty = Decimal(bucket) * order_qty
-        half_step = order_qty * Decimal("0.5")
+        if ctx["bull_trend"]:
+            if current_position_qty < 0:
+                return TradeSignal("buy", abs(current_position_qty), "grid_bull_cover")
+            if pos_f == 0 and px <= f1 * 0.997:
+                return TradeSignal("buy", order_qty, "grid_bull_long_l1")
+            if pos_f > 0 and px >= entry * (1.0 + step_pct * 1.2):
+                return TradeSignal("sell", current_position_qty, "grid_bull_long_tp")
+            if pos_f > 0 and pos_f < q_f * 2.5 and px <= entry * (1.0 - step_pct):
+                return TradeSignal("buy", order_qty, "grid_bull_long_add")
+            return TradeSignal(None, Decimal("0"), "grid_bull_hold")
 
-        if target_qty > current_position_qty + half_step:
-            return TradeSignal("buy", order_qty, f"grid_buy_level_{bucket}")
-        if current_position_qty > target_qty + half_step and current_position_qty > 0:
-            sell_qty = min(order_qty, current_position_qty)
-            return TradeSignal("sell", sell_qty, f"grid_sell_level_{bucket}")
-        return TradeSignal(None, Decimal("0"), f"grid_hold_level_{bucket}")
+        # Sideways neutral range -> fixed-anchor oscillation capture
+        if pos_f == 0:
+            if px <= anchor * (1.0 - step_pct):
+                return TradeSignal("buy", order_qty, "grid_range_buy")
+            if mtype == "perp" and px >= anchor * (1.0 + step_pct):
+                return TradeSignal("sell", order_qty, "grid_range_short")
+        elif pos_f > 0 and px >= entry * (1.0 + step_pct):
+            return TradeSignal("sell", current_position_qty, "grid_range_sell_tp")
+        elif pos_f < 0 and px <= entry * (1.0 - step_pct):
+            return TradeSignal("buy", abs(current_position_qty), "grid_range_cover_tp")
+
+        return TradeSignal(None, Decimal("0"), "grid_neutral_hold")
 
 
 class DcaSmartStrategy(BaseStrategy):
-    """Dip-buying Martingale/DCA strategy: scales in on dips and exits entire bag on target."""
+    """V3 Trend-Gated Smart DCA: scales pullbacks in bull (or bounces in Perp bear)."""
 
     name = "dca_smart"
 
@@ -188,43 +321,56 @@ class DcaSmartStrategy(BaseStrategy):
         current_position_qty: Decimal,
         params: dict[str, Any],
     ) -> TradeSignal:
-        if len(price_history) < 5:
-            return TradeSignal(None, Decimal("0"), "warming_up_dca")
-
-        latest = price_history[-1]
         order_qty = Decimal(str(params.get("order_qty", "0.02")))
-        step_drop_pct = Decimal(str(params.get("step_drop_pct", "2.0")))
-        take_profit_pct = Decimal(str(params.get("take_profit_pct", "3.5")))
-        max_layers = max(1, min(10, int(params.get("max_layers", 4))))
-
         if order_qty <= 0:
             return TradeSignal(None, Decimal("0"), "invalid_order_qty")
+        if len(price_history) < 75:
+            return TradeSignal(None, Decimal("0"), "warming_up_dca")
 
-        window = price_history[-min(20, len(price_history)) :]
-        recent_high = max(window)
-        if current_position_qty <= 0:
-            pullback_trigger = recent_high * (Decimal("1") - step_drop_pct / Decimal("200"))
-            if latest <= pullback_trigger or latest < price_history[-2]:
-                return TradeSignal("buy", order_qty, "dca_initial_entry")
-            return TradeSignal(None, Decimal("0"), "dca_waiting_pullback")
+        mtype = str(params.get("_market_type", "spot")).lower()
+        step_drop_pct = float(params.get("step_drop_pct", "1.6") or 1.6) / 100.0
+        tp_pct = float(params.get("take_profit_pct", "2.8") or 2.8) / 100.0
+        max_layers = max(1, min(10, int(params.get("max_layers", 3))))
 
-        layers = max(1, int((current_position_qty / order_qty).to_integral_value()))
-        runtime_entry = Decimal(str(params.get("_runtime_entry_price", 0) or 0))
-        anchor = runtime_entry if runtime_entry > 0 else (sum(window) / Decimal(len(window)))
+        closes = [float(p) for p in price_history[-120:]]
+        ctx = _macro_context(closes)
+        px, f1 = ctx["px"], ctx["f1"]
+        prev_px = closes[-2]
+        entry_cfg = float(params.get("_runtime_entry_price", 0) or 0)
+        entry = entry_cfg if entry_cfg > 0 else px
 
-        tp_price = anchor * (Decimal("1") + take_profit_pct / Decimal("100"))
-        if latest >= tp_price:
+        if current_position_qty == 0:
+            if ctx["bull_trend"] and px <= f1 * 1.001 and px > prev_px:
+                return TradeSignal("buy", order_qty, "dca_bull_pullback")
+            if mtype == "perp" and ctx["bear_trend"] and px >= f1 * 0.999 and px < prev_px:
+                return TradeSignal("sell", order_qty, "dca_bear_bounce")
+            return TradeSignal(None, Decimal("0"), "dca_waiting_trend")
+
+        if current_position_qty > 0:
+            layers = max(1, round(float(current_position_qty / order_qty)))
+            if px >= entry * (1.0 + tp_pct):
+                return TradeSignal("sell", current_position_qty, f"dca_long_tp(+{tp_pct*100:.1f}%)")
+            if (
+                layers < max_layers
+                and px <= entry * (1.0 - step_drop_pct * layers)
+                and not ctx["bear_trend"]
+            ):
+                return TradeSignal("buy", order_qty, f"dca_long_layer_{layers + 1}")
+            return TradeSignal(None, Decimal("0"), f"dca_holding_long_{layers}")
+
+        # Short DCA layers (Perp bear trend)
+        layers = max(1, round(float(abs(current_position_qty) / order_qty)))
+        if px <= entry * (1.0 - tp_pct):
             return TradeSignal(
-                "sell",
-                current_position_qty,
-                f"dca_take_profit(+{take_profit_pct}%)",
+                "buy", abs(current_position_qty), f"dca_short_tp(+{tp_pct*100:.1f}%)"
             )
-
-        step_mult = (step_drop_pct * Decimal(layers)) / Decimal("100")
-        next_dip_price = anchor * (Decimal("1") - step_mult)
-        if layers < max_layers and latest <= next_dip_price:
-            return TradeSignal("buy", order_qty, f"dca_safety_layer_{layers + 1}")
-        return TradeSignal(None, Decimal("0"), f"dca_holding_layer_{layers}")
+        if (
+            layers < max_layers
+            and px >= entry * (1.0 + step_drop_pct * layers)
+            and ctx["bear_trend"]
+        ):
+            return TradeSignal("sell", order_qty, f"dca_short_layer_{layers + 1}")
+        return TradeSignal(None, Decimal("0"), f"dca_holding_short_{layers}")
 
 
 STRATEGY_REGISTRY: dict[str, BaseStrategy] = {
