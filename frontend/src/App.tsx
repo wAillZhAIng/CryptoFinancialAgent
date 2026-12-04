@@ -214,12 +214,13 @@ function AppShell() {
     bootstrap();
   }, []);
 
+  const userId = user?.id;
   useEffect(() => {
-    if (!user) return;
+    if (!userId) return;
     refreshData();
     const timer = setInterval(refreshData, 5000);
     return () => clearInterval(timer);
-  }, [user, refreshData]);
+  }, [userId, refreshData]);
 
   async function handleLogout() {
     const rt = getRefreshToken();
