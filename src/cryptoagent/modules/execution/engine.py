@@ -217,9 +217,11 @@ class ExecutionEngine:
                 deposit_every = max(5.0, self._settings.deposit_poll_interval_seconds)
                 if now_mono - self._last_deposit_poll_ts >= deposit_every:
                     self._last_deposit_poll_ts = now_mono
-                    transfers = await fetch_trongrid_usdt_transfers(self._settings)
-                    if transfers:
-                        async with self._session_factory() as session:
+                    async with self._session_factory() as session:
+                        transfers = await fetch_trongrid_usdt_transfers(
+                            self._settings, session=session
+                        )
+                        if transfers:
                             await process_trc20_transfers(
                                 session, settings=self._settings, transfers=transfers
                             )

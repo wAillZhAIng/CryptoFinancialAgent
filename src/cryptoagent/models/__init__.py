@@ -19,6 +19,8 @@ from cryptoagent.models.tables import (
     RefreshToken,
     SubscriptionOrder,
     SupportTicket,
+    TronProcessedTx,
+    TronScanState,
     UnmatchedChainTx,
     User,
 )
@@ -42,6 +44,8 @@ __all__ = [
     "RefreshToken",
     "SubscriptionOrder",
     "SupportTicket",
+    "TronProcessedTx",
+    "TronScanState",
     "UnmatchedChainTx",
     "User",
 ]

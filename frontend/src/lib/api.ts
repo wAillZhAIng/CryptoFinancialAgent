@@ -49,6 +49,9 @@ export interface ExchangeAccount {
   last_verified_at: string;
 }
 
+export const SUPPORT_TELEGRAM_HANDLE = "nblol";
+export const SUPPORT_TELEGRAM_URL = "https://t.me/nblol";
+
 export interface CreditAccount {
   user_id: string;
   plan_tier: string;
@@ -56,6 +59,7 @@ export interface CreditAccount {
   reduce_only_threshold: string;
   available_balance: string;
   frozen_balance: string;
+  fee_shortfall_balance?: string;
   below_reduce_only: boolean;
 }
 
@@ -272,6 +276,11 @@ export interface DepositConfig {
   ttl_minutes: number;
   public_egress_ip: string;
   simulate_allowed: boolean;
+  support_telegram_handle?: string;
+  support_telegram_url?: string;
+  integrity_ok?: boolean;
+  receiver_pinned?: boolean;
+  integrity_warnings?: string[];
 }
 
 export interface DepositOrder {
@@ -326,6 +335,38 @@ export interface TrialBalanceReport {
   rebate_discrepancy: string;
   onchain_trc20_paid_total: string;
   unresolved_unmatched_total: string;
+  total_fee_shortfall_outstanding?: string;
+  total_fee_shortfall_accrued?: string;
+  total_shortfall_repaid?: string;
+  shortfall_discrepancy?: string;
+}
+
+export interface UsdtReconcileReport {
+  network: string;
+  balanced: boolean;
+  discrepancy_usdt: string;
+  processed_order_matched_count: number;
+  processed_order_matched_usdt: string;
+  paid_deposit_orders_count: number;
+  paid_deposit_orders_usdt: string;
+  processed_manual_count: number;
+  processed_manual_usdt: string;
+  resolved_unmatched_count: number;
+  resolved_unmatched_usdt: string;
+  open_unmatched_count: number;
+  open_unmatched_usdt: string;
+  watcher_last_block_timestamp: number;
+  watcher_last_polled_at: string | null;
+  watcher_last_error: string | null;
+  payment_integrity: {
+    ok: boolean;
+    receiver_pinned: boolean;
+    qr_verified: boolean | null;
+    support_telegram_handle: string;
+    support_telegram_url: string;
+    warnings: string[];
+    errors: string[];
+  };
 }
 
 export interface SupportTicket {
@@ -371,6 +412,7 @@ export interface AdminUserDetail {
   referral_code: string;
   available_credits: string;
   frozen_credits: string;
+  fee_shortfall_credits?: string;
   rebate_transferable: string;
   active_bots: number;
   created_at: string;
@@ -384,6 +426,8 @@ export interface UnmatchedChainTx {
   to_address: string;
   amount: string;
   block_ts: string;
+  reason?: string;
+  candidate_order_id?: string | null;
   resolved: boolean;
   matched_user_id: string | null;
 }
@@ -737,6 +781,7 @@ export const api = {
       { method: "POST", body: JSON.stringify({ amount, fake_contract }) }
     ),
   adminTrialBalance: () => apiRequest<TrialBalanceReport>("/admin/finance/trial-balance"),
+  adminUsdtReconcile: () => apiRequest<UsdtReconcileReport>("/admin/finance/usdt-reconcile"),
   createSupportTicket: (category: string, subject: string, message: string) =>
     apiRequest<SupportTicket>("/support/tickets", {
       method: "POST",

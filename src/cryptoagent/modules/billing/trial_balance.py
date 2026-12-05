@@ -37,6 +37,10 @@ class TrialBalanceReport:
     rebate_discrepancy: Decimal
     onchain_trc20_paid_total: Decimal
     unresolved_unmatched_total: Decimal
+    total_fee_shortfall_outstanding: Decimal = Decimal("0")
+    total_fee_shortfall_accrued: Decimal = Decimal("0")
+    total_shortfall_repaid: Decimal = Decimal("0")
+    shortfall_discrepancy: Decimal = Decimal("0")
 
 
 def _dec(val: object) -> Decimal:
@@ -57,6 +61,8 @@ async def compute_trial_balance(session: AsyncSession) -> TrialBalanceReport:
     total_topups = by_type.get("TOPUP", _dec(0))
     total_rebate_transfers = by_type.get("REBATE_TRANSFER", _dec(0))
     total_fees_captured = by_type.get("CAPTURE", _dec(0))
+    total_shortfall_repaid = by_type.get("SHORTFALL_REPAY", _dec(0))
+    total_fee_shortfall_accrued = by_type.get("FEE_SHORTFALL", _dec(0))
     total_subscription_burned = by_type.get("SUBSCRIPTION", _dec(0))
 
     acct_row = (
@@ -64,17 +70,26 @@ async def compute_trial_balance(session: AsyncSession) -> TrialBalanceReport:
             select(
                 func.coalesce(func.sum(CreditAccount.available_balance), 0),
                 func.coalesce(func.sum(CreditAccount.frozen_balance), 0),
+                func.coalesce(func.sum(CreditAccount.fee_shortfall_balance), 0),
             )
         )
     ).one()
     total_available = _dec(acct_row[0])
     total_frozen = _dec(acct_row[1])
+    total_fee_shortfall_outstanding = _dec(acct_row[2])
 
     total_inflow = (total_topups + total_rebate_transfers).quantize(_QUANT)
     total_accounted = (
-        total_available + total_frozen + total_fees_captured + total_subscription_burned
+        total_available
+        + total_frozen
+        + total_fees_captured
+        + total_shortfall_repaid
+        + total_subscription_burned
     ).quantize(_QUANT)
     discrepancy = (total_inflow - total_accounted).quantize(_QUANT)
+    shortfall_discrepancy = (
+        total_fee_shortfall_accrued - (total_fee_shortfall_outstanding + total_shortfall_repaid)
+    ).quantize(_QUANT)
 
     rebate_rows = (
         await session.execute(
@@ -106,7 +121,11 @@ async def compute_trial_balance(session: AsyncSession) -> TrialBalanceReport:
         )
     )
 
-    is_balanced = discrepancy == Decimal("0") and rebate_discrepancy == Decimal("0")
+    is_balanced = (
+        discrepancy == Decimal("0")
+        and rebate_discrepancy == Decimal("0")
+        and shortfall_discrepancy == Decimal("0")
+    )
     return TrialBalanceReport(
         total_topups=total_topups,
         total_rebate_transfers=total_rebate_transfers,
@@ -123,4 +142,8 @@ async def compute_trial_balance(session: AsyncSession) -> TrialBalanceReport:
         rebate_discrepancy=rebate_discrepancy,
         onchain_trc20_paid_total=onchain_paid,
         unresolved_unmatched_total=unmatched_unresolved,
+        total_fee_shortfall_outstanding=total_fee_shortfall_outstanding,
+        total_fee_shortfall_accrued=total_fee_shortfall_accrued,
+        total_shortfall_repaid=total_shortfall_repaid,
+        shortfall_discrepancy=shortfall_discrepancy,
     )

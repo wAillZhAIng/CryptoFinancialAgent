@@ -8,6 +8,7 @@ import {
   Lock,
   Mail,
   Scale,
+  Send,
   ShieldCheck,
   Users,
 } from "lucide-react";
@@ -15,6 +16,8 @@ import { StatusBadge } from "../components/StatusBadge";
 import { useI18n } from "../i18n/translations";
 import {
   api,
+  SUPPORT_TELEGRAM_HANDLE,
+  SUPPORT_TELEGRAM_URL,
   type ActiveSession,
   type AdminOverview,
   type AdminUserDetail,
@@ -22,6 +25,7 @@ import {
   type SupportTicket,
   type TrialBalanceReport,
   type UnmatchedChainTx,
+  type UsdtReconcileReport,
   type User,
 } from "../lib/api";
 
@@ -58,6 +62,7 @@ export function SecurityAdminPage({
   // Full Admin Ops state
   const [adminOverview, setAdminOverview] = useState<AdminOverview | null>(null);
   const [trialBalance, setTrialBalance] = useState<TrialBalanceReport | null>(null);
+  const [usdtReconcile, setUsdtReconcile] = useState<UsdtReconcileReport | null>(null);
   const [adminUsers, setAdminUsers] = useState<AdminUserDetail[]>([]);
   const [unmatchedTxs, setUnmatchedTxs] = useState<UnmatchedChainTx[]>([]);
   const [adminTickets, setAdminTickets] = useState<SupportTicket[]>([]);
@@ -82,15 +87,17 @@ export function SecurityAdminPage({
     }
     if (user.role === "admin") {
       try {
-        const [ov, tb, us, unm, aTks] = await Promise.all([
+        const [ov, tb, rec, us, unm, aTks] = await Promise.all([
           api.adminOverview(),
           api.adminTrialBalance(),
+          api.adminUsdtReconcile(),
           api.adminUsersDetail(),
           api.adminUnmatchedTxs(),
           api.adminListSupportTickets(),
         ]);
         setAdminOverview(ov);
         setTrialBalance(tb);
+        setUsdtReconcile(rec);
         setAdminUsers(us);
         setUnmatchedTxs(unm);
         setAdminTickets(aTks);
@@ -469,10 +476,21 @@ export function SecurityAdminPage({
 
         {/* User Support Ticket Submission & History */}
         <div className="bg-[#111622] border border-[#1f283d] rounded-2xl p-5 space-y-4">
-          <h2 className="text-sm font-bold text-slate-100 flex items-center gap-2">
-            <Headphones className="w-4 h-4 text-indigo-400" />
-            客服工单与充值申诉
-          </h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-bold text-slate-100 flex items-center gap-2">
+              <Headphones className="w-4 h-4 text-indigo-400" />
+              客服工单与充值申诉
+            </h2>
+            <a
+              href={SUPPORT_TELEGRAM_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="px-3 py-1 rounded-lg bg-sky-500/15 hover:bg-sky-500/30 border border-sky-500/35 text-xs font-semibold text-sky-300 inline-flex items-center gap-1.5 transition"
+            >
+              <Send className="w-3 h-3" />
+              Telegram 客服 @{SUPPORT_TELEGRAM_HANDLE}
+            </a>
+          </div>
           <form onSubmit={handleSubmitTicket} className="space-y-2.5 text-xs">
             <div className="grid grid-cols-3 gap-2">
               <select
@@ -653,6 +671,83 @@ export function SecurityAdminPage({
                   </div>
                 </div>
               </div>
+              {Number(trialBalance.total_fee_shortfall_outstanding || 0) > 0 && (
+                <div className="text-[11px] text-amber-300 pt-1">
+                  待结清手续费欠款总计: {Number(trialBalance.total_fee_shortfall_outstanding).toFixed(4)} Credits
+                  （累计产生 {Number(trialBalance.total_fee_shortfall_accrued || 0).toFixed(4)}，已自动抵扣{" "}
+                  {Number(trialBalance.total_shortfall_repaid || 0).toFixed(4)}）
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* On-Chain TRC-20 Daily Reconciliation & Payment Integrity Guard */}
+          {usdtReconcile && (
+            <div
+              className={`rounded-xl p-4 border space-y-2.5 text-xs tabular-nums ${
+                usdtReconcile.balanced && usdtReconcile.payment_integrity.ok
+                  ? "bg-teal-500/5 border-teal-500/35"
+                  : "bg-amber-500/10 border-amber-500/45"
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-bold text-slate-100 flex items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-teal-400" />
+                  链上 USDT vs 订单日对账 & 收款防篡改守卫 ({usdtReconcile.network})
+                </div>
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                      usdtReconcile.payment_integrity.ok
+                        ? "bg-emerald-500/20 text-emerald-300"
+                        : "bg-rose-500/25 text-rose-300"
+                    }`}
+                  >
+                    {usdtReconcile.payment_integrity.ok ? "INTEGRITY OK" : "INTEGRITY ALERT"}
+                  </span>
+                  <span
+                    className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                      usdtReconcile.balanced
+                        ? "bg-teal-500/20 text-teal-300"
+                        : "bg-amber-500/25 text-amber-300"
+                    }`}
+                  >
+                    {usdtReconcile.balanced
+                      ? "RECONCILED ✓ (差额 = 0)"
+                      : `差额 ${usdtReconcile.discrepancy_usdt} / 待核销 ${usdtReconcile.open_unmatched_count}`}
+                  </span>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                <div className="p-2 rounded-lg bg-[#0b0e14] border border-[#1f283d]">
+                  <div className="text-slate-400">自动匹配核销 (链上 / 订单)</div>
+                  <div className="font-bold text-emerald-400">
+                    {Number(usdtReconcile.processed_order_matched_usdt).toFixed(4)} /{" "}
+                    {Number(usdtReconcile.paid_deposit_orders_usdt).toFixed(4)} U
+                  </div>
+                </div>
+                <div className="p-2 rounded-lg bg-[#0b0e14] border border-[#1f283d]">
+                  <div className="text-slate-400">人工补单核销 (链上 / 工单)</div>
+                  <div className="font-bold text-indigo-300">
+                    {Number(usdtReconcile.processed_manual_usdt).toFixed(4)} /{" "}
+                    {Number(usdtReconcile.resolved_unmatched_usdt).toFixed(4)} U
+                  </div>
+                </div>
+                <div className="p-2 rounded-lg bg-[#0b0e14] border border-[#1f283d]">
+                  <div className="text-slate-400">待核销异常进账池</div>
+                  <div className="font-bold text-amber-300">
+                    {usdtReconcile.open_unmatched_count} 笔 ({Number(usdtReconcile.open_unmatched_usdt).toFixed(4)} U)
+                  </div>
+                </div>
+                <div className="p-2 rounded-lg bg-[#0b0e14] border border-[#1f283d]">
+                  <div className="text-slate-400">游标扫链最新轮询</div>
+                  <div className="font-mono text-slate-200 truncate">
+                    {usdtReconcile.watcher_last_polled_at
+                      ? new Date(usdtReconcile.watcher_last_polled_at).toLocaleTimeString()
+                      : "未触发"}
+                  </div>
+                </div>
+              </div>
             </div>
           )}
 
@@ -696,6 +791,7 @@ export function SecurityAdminPage({
                     <tr className="text-slate-400 border-b border-[#1f283d]">
                       <th className="py-2 pr-3">TxHash</th>
                       <th className="py-2 pr-3">实收金额 (USDT)</th>
+                      <th className="py-2 pr-3">归因诊断</th>
                       <th className="py-2 pr-3">状态</th>
                       <th className="py-2">人工绑定并补发 Credits</th>
                     </tr>
@@ -705,6 +801,16 @@ export function SecurityAdminPage({
                       <tr key={tx.id}>
                         <td className="py-2 pr-3 font-mono text-indigo-300">{tx.tx_hash.slice(0, 22)}...</td>
                         <td className="py-2 pr-3 font-bold text-emerald-400">{Number(tx.amount).toFixed(4)}</td>
+                        <td className="py-2 pr-3">
+                          <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[10px] font-mono">
+                            {tx.reason || "UNMATCHED_INCOMING_TRANSFER"}
+                          </span>
+                          {tx.candidate_order_id && (
+                            <div className="text-[10px] text-slate-400 font-mono mt-0.5">
+                              候选单: {tx.candidate_order_id.slice(0, 8)}...
+                            </div>
+                          )}
+                        </td>
                         <td className="py-2 pr-3">
                           <StatusBadge value={tx.resolved ? "filled" : "reduce_only"} />
                         </td>

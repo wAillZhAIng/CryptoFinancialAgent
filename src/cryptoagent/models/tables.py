@@ -159,6 +159,7 @@ class CreditAccount(Base):
     __table_args__ = (
         CheckConstraint("available_balance >= 0", name="ck_credit_available_non_negative"),
         CheckConstraint("frozen_balance >= 0", name="ck_credit_frozen_non_negative"),
+        CheckConstraint("fee_shortfall_balance >= 0", name="ck_credit_shortfall_non_negative"),
     )
 
     user_id: Mapped[uuid.UUID] = mapped_column(
@@ -168,6 +169,9 @@ class CreditAccount(Base):
         Numeric(20, 8), nullable=False, default=Decimal("0")
     )
     frozen_balance: Mapped[Decimal] = mapped_column(
+        Numeric(20, 8), nullable=False, default=Decimal("0")
+    )
+    fee_shortfall_balance: Mapped[Decimal] = mapped_column(
         Numeric(20, 8), nullable=False, default=Decimal("0")
     )
     updated_at: Mapped[datetime] = mapped_column(
@@ -478,11 +482,53 @@ class UnmatchedChainTx(Base):
     to_address: Mapped[str] = mapped_column(String(64), nullable=False)
     amount: Mapped[Decimal] = mapped_column(Numeric(20, 8), nullable=False)
     block_ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    reason: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="UNMATCHED_INCOMING_TRANSFER"
+    )
+    candidate_order_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)
     matched_user_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+
+
+class TronScanState(Base):
+    """Persistent cursor checkpoint for paginated TronGrid TRC-20 polling."""
+
+    __tablename__ = "tron_scan_state"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    network: Mapped[str] = mapped_column(String(32), nullable=False)
+    last_block_timestamp: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    last_fingerprint: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_polled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
+    )
+
+
+class TronProcessedTx(Base):
+    """Independent replay-protection and on-chain settlement ledger for TRC-20 USDT transfers."""
+
+    __tablename__ = "tron_processed_txs"
+
+    tx_hash: Mapped[str] = mapped_column(String(128), primary_key=True)
+    network: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    order_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)
+    from_address: Mapped[str] = mapped_column(String(64), nullable=False)
+    to_address: Mapped[str] = mapped_column(String(64), nullable=False)
+    contract_address: Mapped[str] = mapped_column(String(64), nullable=False)
+    amount: Mapped[Decimal] = mapped_column(Numeric(20, 8), nullable=False)
+    block_ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # ORDER_MATCHED | MANUAL_UNMATCHED_CREDIT
+    settlement_kind: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="ORDER_MATCHED"
+    )
+    processed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow
     )
 

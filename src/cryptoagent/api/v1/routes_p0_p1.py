@@ -37,6 +37,10 @@ from cryptoagent.modules.billing.subscriptions import (
     subscribe_plan_with_credits,
 )
 from cryptoagent.modules.billing.trial_balance import compute_trial_balance
+from cryptoagent.modules.deposits.immutable_payment import (
+    PaymentTamperError,
+    verify_payment_integrity,
+)
 from cryptoagent.modules.deposits.service import (
     ChainTrc20Transfer,
     DepositError,
@@ -44,6 +48,7 @@ from cryptoagent.modules.deposits.service import (
     create_deposit_order,
     fetch_trongrid_usdt_transfers,
     process_trc20_transfers,
+    reconcile_usdt_daily,
     submit_deposit_appeal,
 )
 from cryptoagent.modules.iam.service import record_audit_log
@@ -113,6 +118,7 @@ async def get_deposit_config(
     container: AppContainer = Depends(get_container),
 ) -> dict[str, Any]:
     s = container.settings
+    integrity = verify_payment_integrity(s, raise_on_error=False)
     return {
         "tron_network": s.tron_network,
         "receiver_address": s.tron_receiver_address,
@@ -120,6 +126,11 @@ async def get_deposit_config(
         "ttl_minutes": s.deposit_order_ttl_minutes,
         "public_egress_ip": s.public_egress_ip,
         "simulate_allowed": s.app_env != "production",
+        "support_telegram_handle": integrity.support_telegram_handle,
+        "support_telegram_url": integrity.support_telegram_url,
+        "integrity_ok": integrity.ok,
+        "receiver_pinned": integrity.receiver_pinned,
+        "integrity_warnings": integrity.warnings,
     }
 
 
@@ -186,13 +197,22 @@ async def trigger_deposit_poll(
     db: AsyncSession = Depends(get_db),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, Any]:
-    transfers = await fetch_trongrid_usdt_transfers(container.settings)
-    summary = await process_trc20_transfers(db, settings=container.settings, transfers=transfers)
+    try:
+        transfers = await fetch_trongrid_usdt_transfers(container.settings, session=db)
+        summary = await process_trc20_transfers(
+            db, settings=container.settings, transfers=transfers
+        )
+    except PaymentTamperError as err:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": err.code, "message": err.message},
+        ) from err
     return {
         "network": summary.network,
         "fetched_txs": summary.fetched_txs,
         "matched_orders": summary.matched_orders,
         "unmatched_logged": summary.unmatched_logged,
+        "failed_txs": summary.failed_txs,
     }
 
 
@@ -451,6 +471,7 @@ async def admin_users_detail(
                 "referral_code": u.referral_code,
                 "available_credits": str(ca.available_balance if ca else Decimal("0")),
                 "frozen_credits": str(ca.frozen_balance if ca else Decimal("0")),
+                "fee_shortfall_credits": str(ca.fee_shortfall_balance if ca else Decimal("0")),
                 "rebate_transferable": str(ra.transferable_balance if ra else Decimal("0")),
                 "active_bots": bot_counts.get(u.id, 0),
                 "created_at": u.created_at.isoformat(),
@@ -539,6 +560,8 @@ async def admin_list_unmatched_txs(
             "to_address": r.to_address,
             "amount": str(r.amount),
             "block_ts": r.block_ts.isoformat(),
+            "reason": r.reason,
+            "candidate_order_id": str(r.candidate_order_id) if r.candidate_order_id else None,
             "resolved": r.resolved_at is not None,
             "matched_user_id": str(r.matched_user_id) if r.matched_user_id else None,
         }
@@ -630,6 +653,50 @@ async def admin_finance_trial_balance(
         "rebate_discrepancy": str(tb.rebate_discrepancy),
         "onchain_trc20_paid_total": str(tb.onchain_trc20_paid_total),
         "unresolved_unmatched_total": str(tb.unresolved_unmatched_total),
+        "total_fee_shortfall_outstanding": str(tb.total_fee_shortfall_outstanding),
+        "total_fee_shortfall_accrued": str(tb.total_fee_shortfall_accrued),
+        "total_shortfall_repaid": str(tb.total_shortfall_repaid),
+        "shortfall_discrepancy": str(tb.shortfall_discrepancy),
+    }
+
+
+@router.get("/admin/finance/usdt-reconcile")
+async def admin_finance_usdt_reconcile(
+    network: str | None = None,
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    s = container.settings
+    target_net = network.strip().lower() if network else s.tron_network.strip().lower()
+    report = await reconcile_usdt_daily(db, network=target_net)
+    integrity = verify_payment_integrity(s, raise_on_error=False)
+    return {
+        "network": report.network,
+        "balanced": report.balanced,
+        "discrepancy_usdt": f"{report.discrepancy_usdt:.8f}",
+        "processed_order_matched_count": report.processed_order_matched_count,
+        "processed_order_matched_usdt": f"{report.processed_order_matched_usdt:.8f}",
+        "paid_deposit_orders_count": report.paid_deposit_orders_count,
+        "paid_deposit_orders_usdt": f"{report.paid_deposit_orders_usdt:.8f}",
+        "processed_manual_count": report.processed_manual_count,
+        "processed_manual_usdt": f"{report.processed_manual_usdt:.8f}",
+        "resolved_unmatched_count": report.resolved_unmatched_count,
+        "resolved_unmatched_usdt": f"{report.resolved_unmatched_usdt:.8f}",
+        "open_unmatched_count": report.open_unmatched_count,
+        "open_unmatched_usdt": f"{report.open_unmatched_usdt:.8f}",
+        "watcher_last_block_timestamp": report.watcher_last_block_timestamp,
+        "watcher_last_polled_at": report.watcher_last_polled_at,
+        "watcher_last_error": report.watcher_last_error,
+        "payment_integrity": {
+            "ok": integrity.ok,
+            "receiver_pinned": integrity.receiver_pinned,
+            "qr_verified": integrity.qr_verified,
+            "support_telegram_handle": integrity.support_telegram_handle,
+            "support_telegram_url": integrity.support_telegram_url,
+            "warnings": integrity.warnings,
+            "errors": integrity.errors,
+        },
     }
 
 

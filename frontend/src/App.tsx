@@ -8,6 +8,7 @@ import {
   LayoutDashboard,
   LogOut,
   OctagonAlert,
+  Send,
   Shield,
   Sparkles,
   Wallet,
@@ -19,6 +20,8 @@ import {
   clearTokens,
   getAccessToken,
   getRefreshToken,
+  SUPPORT_TELEGRAM_HANDLE,
+  SUPPORT_TELEGRAM_URL,
   type AiRegimeSnapshot,
   type AiReviewReport,
   type AuditLog,
@@ -354,8 +357,22 @@ function AppShell() {
           </nav>
         </div>
 
-        {/* User Plan Card & Sign Out */}
+        {/* User Plan Card, Telegram Support & Sign Out */}
         <div className="space-y-2.5 border-t border-[#1C2436] pt-4">
+          <a
+            href={depositConfig?.support_telegram_url || SUPPORT_TELEGRAM_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/30 text-xs font-semibold text-sky-300 transition"
+          >
+            <span className="inline-flex items-center gap-2">
+              <Send className="w-3.5 h-3.5 text-sky-400" />
+              {t("telegramSupport")}
+            </span>
+            <span className="font-mono text-[11px] text-sky-200">
+              @{depositConfig?.support_telegram_handle || SUPPORT_TELEGRAM_HANDLE}
+            </span>
+          </a>
           <div className="px-3 py-2 rounded-xl bg-[#131A29] border border-[#222C42]">
             <div className="text-xs font-semibold text-slate-100 truncate">{user.email}</div>
             <div className="flex items-center justify-between mt-1">
@@ -490,6 +507,14 @@ function AppShell() {
               {item.label}
             </button>
           ))}
+          <a
+            href={depositConfig?.support_telegram_url || SUPPORT_TELEGRAM_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap bg-sky-500/15 text-sky-300 border border-sky-500/30 inline-flex items-center gap-1"
+          >
+            <Send className="w-3 h-3" />@{depositConfig?.support_telegram_handle || SUPPORT_TELEGRAM_HANDLE}
+          </a>
         </div>
 
         {/* Workspace Canvas */}

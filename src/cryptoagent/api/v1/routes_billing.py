@@ -43,6 +43,7 @@ async def get_credit_account(
     account = await db.scalar(select(CreditAccount).where(CreditAccount.user_id == user.id))
     avail = account.available_balance if account else Decimal("0")
     frozen = account.frozen_balance if account else Decimal("0")
+    shortfall = account.fee_shortfall_balance if account else Decimal("0")
     return CreditAccountResponse(
         user_id=user.id,
         plan_tier=user.plan_tier,
@@ -50,7 +51,8 @@ async def get_credit_account(
         reduce_only_threshold=policy.reduce_only_threshold,
         available_balance=avail,
         frozen_balance=frozen,
-        below_reduce_only=avail < policy.reduce_only_threshold,
+        fee_shortfall_balance=shortfall,
+        below_reduce_only=shortfall > 0 or avail < policy.reduce_only_threshold,
     )
 
 

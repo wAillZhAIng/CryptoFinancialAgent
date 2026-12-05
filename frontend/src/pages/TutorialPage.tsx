@@ -7,10 +7,15 @@ import {
   Copy,
   KeyRound,
   Rocket,
+  Send,
   ShieldCheck,
   Wallet,
 } from "lucide-react";
-import type { DepositConfig } from "../lib/api";
+import {
+  SUPPORT_TELEGRAM_HANDLE,
+  SUPPORT_TELEGRAM_URL,
+  type DepositConfig,
+} from "../lib/api";
 
 type GuideTab = "quickstart" | "binance" | "okx" | "bybit" | "glossary" | "legal";
 
@@ -28,6 +33,8 @@ export function TutorialPage({
 
   const whitelistIp =
     depositConfig?.public_egress_ip || window.location.hostname || "127.0.0.1";
+  const tgHandle = depositConfig?.support_telegram_handle || SUPPORT_TELEGRAM_HANDLE;
+  const tgUrl = depositConfig?.support_telegram_url || SUPPORT_TELEGRAM_URL;
 
   function copyIp() {
     navigator.clipboard?.writeText(whitelistIp);
@@ -62,19 +69,33 @@ export function TutorialPage({
           </p>
         </div>
 
-        <div className="flex items-center gap-2 bg-[#0b0e14] border border-emerald-500/30 rounded-xl px-3.5 py-2 text-xs">
-          <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
-          <div>
-            <div className="text-[10px] text-slate-400">本平台专属白名单出口 IP</div>
-            <div className="font-mono font-bold text-emerald-300">{whitelistIp}</div>
-          </div>
-          <button
-            onClick={copyIp}
-            className="ml-2 px-2.5 py-1 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300 font-semibold inline-flex items-center gap-1 cursor-pointer"
+        <div className="flex flex-wrap items-center gap-2.5">
+          <a
+            href={tgUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="flex items-center gap-2 bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 rounded-xl px-3.5 py-2 text-xs text-sky-200 font-semibold transition"
           >
-            {copiedIp ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-            {copiedIp ? "已复制" : "复制"}
-          </button>
+            <Send className="w-4 h-4 text-sky-400 shrink-0" />
+            <div>
+              <div className="text-[10px] text-sky-300/80">官方 Telegram 客服</div>
+              <div className="font-mono font-bold text-sky-200">@{tgHandle}</div>
+            </div>
+          </a>
+          <div className="flex items-center gap-2 bg-[#0b0e14] border border-emerald-500/30 rounded-xl px-3.5 py-2 text-xs">
+            <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+            <div>
+              <div className="text-[10px] text-slate-400">本平台专属白名单出口 IP</div>
+              <div className="font-mono font-bold text-emerald-300">{whitelistIp}</div>
+            </div>
+            <button
+              onClick={copyIp}
+              className="ml-2 px-2.5 py-1 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300 font-semibold inline-flex items-center gap-1 cursor-pointer"
+            >
+              {copiedIp ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+              {copiedIp ? "已复制" : "复制"}
+            </button>
+          </div>
         </div>
       </div>
 
@@ -380,13 +401,22 @@ export function TutorialPage({
               <h3 className="text-sm font-bold text-slate-100">数据安全与隐私政策 (Privacy Policy)</h3>
               <p>· <b>零明文密钥存储：</b>所有交易所 API Secret / Passphrase 均采用 AES-256-GCM 信封加密（每条记录独立 DEK）存储于数据库，且日志系统自动脱敏，任何管理员均无法查看明文。</p>
               <p>· <b>会话与设备控制：</b>您可随时在「安全与管理」页面查看当前在线会话并一键全端踢下线，同时强烈建议开启 Google Authenticator 2FA。</p>
-              <div className="pt-2">
+              <div className="pt-2 flex flex-wrap gap-2">
                 <button
                   onClick={() => onNavigate("security")}
                   className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold cursor-pointer"
                 >
                   遇到问题？前往提交客服工单 →
                 </button>
+                <a
+                  href={tgUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-4 py-2 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-sky-200 font-semibold inline-flex items-center gap-1.5 transition"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  Telegram 客服 @{tgHandle}
+                </a>
               </div>
             </div>
           </div>

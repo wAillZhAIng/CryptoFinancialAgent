@@ -8,6 +8,7 @@ import {
   KeyRound,
   QrCode,
   RefreshCw,
+  Send,
   ShieldCheck,
   Wallet,
 } from "lucide-react";
@@ -16,6 +17,8 @@ import { StatusBadge } from "../components/StatusBadge";
 import { useI18n } from "../i18n/translations";
 import {
   api,
+  SUPPORT_TELEGRAM_HANDLE,
+  SUPPORT_TELEGRAM_URL,
   type CreditAccount,
   type DepositConfig,
   type DepositOrder,
@@ -185,7 +188,10 @@ export function BillingVaultPage({
 
   const avail = Number(creditAccount?.available_balance || 0);
   const frozen = Number(creditAccount?.frozen_balance || 0);
+  const shortfall = Number(creditAccount?.fee_shortfall_balance || 0);
   const thresh = Number(creditAccount?.reduce_only_threshold || 5);
+  const tgHandle = depositConfig?.support_telegram_handle || SUPPORT_TELEGRAM_HANDLE;
+  const tgUrl = depositConfig?.support_telegram_url || SUPPORT_TELEGRAM_URL;
   const barPct = Math.min(100, Math.max(4, (avail / Math.max(thresh * 4, 1)) * 100));
 
   const filteredLedger = ledger.filter((e) => ledgerFilter === "ALL" || e.entry_type === ledgerFilter);
@@ -268,6 +274,17 @@ export function BillingVaultPage({
             <div className="text-[11px] text-slate-400 leading-relaxed">
               官方 USDT 合约校验：<code className="text-slate-300">{depositConfig?.contract_address}</code>
               （自动拦截假 USDT 空气币，链上确认后约 10 秒自动到账并给邀请人返 5%）
+            </div>
+            <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-sky-500/10 border border-sky-500/25 text-[11px]">
+              <span className="text-sky-200">充值疑问或人工核单？联系官方 Telegram 客服</span>
+              <a
+                href={tgUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/35 text-sky-200 font-bold shrink-0 transition"
+              >
+                <Send className="w-3 h-3" />@{tgHandle}
+              </a>
             </div>
           </form>
 
@@ -380,6 +397,14 @@ export function BillingVaultPage({
                 </div>
               </div>
             </div>
+            {shortfall > 0 && (
+              <div className="mb-4 px-3 py-2 rounded-xl bg-rose-500/15 border border-rose-500/35 text-xs text-rose-200 flex items-center justify-between gap-2">
+                <span>待结清手续费欠款（下次充值自动优先抵扣，结清前禁止开新仓）</span>
+                <span className="font-bold tabular-nums text-rose-300">
+                  {shortfall.toFixed(4)} Credits
+                </span>
+              </div>
+            )}
 
             <div className="space-y-1.5">
               <div className="flex justify-between text-xs">

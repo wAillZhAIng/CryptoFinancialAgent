@@ -48,6 +48,7 @@ async def _get_locked_credit_account(session: AsyncSession, user_id: uuid.UUID) 
             user_id=user_id,
             available_balance=Decimal("0"),
             frozen_balance=Decimal("0"),
+            fee_shortfall_balance=Decimal("0"),
         )
         session.add(account)
         await session.flush()
@@ -73,7 +74,8 @@ async def is_below_reduce_only_threshold(session: AsyncSession, user: User) -> b
     policy = await get_fee_policy(session, user.plan_tier)
     account = await session.scalar(select(CreditAccount).where(CreditAccount.user_id == user.id))
     available = account.available_balance if account is not None else Decimal("0")
-    return available < policy.reduce_only_threshold
+    shortfall = account.fee_shortfall_balance if account is not None else Decimal("0")
+    return shortfall > 0 or available < policy.reduce_only_threshold
 
 
 async def topup_credits(
@@ -111,6 +113,23 @@ async def topup_credits(
     session.add(entry)
     await session.flush()
 
+    # Auto-settle any transparent fee shortfall owed from prior extreme slippage fills
+    if account.fee_shortfall_balance > 0 and account.available_balance > 0:
+        repay = _q(min(account.available_balance, account.fee_shortfall_balance))
+        if repay > 0:
+            account.available_balance = _q(account.available_balance - repay)
+            account.fee_shortfall_balance = _q(account.fee_shortfall_balance - repay)
+            repay_entry = LedgerEntry(
+                user_id=user_id,
+                idempotency_key=f"shortfall_repay:{idempotency_key}",
+                entry_type="SHORTFALL_REPAY",
+                amount=repay,
+                balance_after=account.available_balance,
+                frozen_after=account.frozen_balance,
+            )
+            session.add(repay_entry)
+            await session.flush()
+
     # Automatically accrue 5% fuel-only rebate to the inviter on every top-up
     await award_topup_rebate(
         session,
@@ -146,6 +165,11 @@ async def hold_for_order(
         return existing
 
     account = await _get_locked_credit_account(session, user_id)
+    if account.fee_shortfall_balance > 0:
+        raise InsufficientCreditsError(
+            account.available_balance,
+            _q(amt + account.fee_shortfall_balance),
+        )
     if account.available_balance < amt:
         raise InsufficientCreditsError(account.available_balance, amt)
 
@@ -195,6 +219,7 @@ async def capture_for_fill(
         actual_charged = _q(from_frozen + from_available)
     else:
         actual_charged = from_frozen
+    shortfall = _q(amt - actual_charged)
 
     entry = LedgerEntry(
         user_id=user_id,
@@ -207,6 +232,21 @@ async def capture_for_fill(
         broker_id_used=broker_id_used,
     )
     session.add(entry)
+
+    if shortfall > 0:
+        account.fee_shortfall_balance = _q(account.fee_shortfall_balance + shortfall)
+        shortfall_entry = LedgerEntry(
+            user_id=user_id,
+            idempotency_key=f"shortfall:{exchange}:{exchange_fill_id}",
+            entry_type="FEE_SHORTFALL",
+            amount=shortfall,
+            balance_after=account.available_balance,
+            frozen_after=account.frozen_balance,
+            ref_order_id=order_id,
+            broker_id_used=broker_id_used,
+        )
+        session.add(shortfall_entry)
+
     await session.flush()
     return entry
 

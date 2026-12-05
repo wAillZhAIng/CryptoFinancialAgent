@@ -114,6 +114,7 @@ class CreditAccountResponse(BaseModel):
     reduce_only_threshold: Decimal
     available_balance: Decimal
     frozen_balance: Decimal
+    fee_shortfall_balance: Decimal = Decimal("0")
     below_reduce_only: bool
 
 

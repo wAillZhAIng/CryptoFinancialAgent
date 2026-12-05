@@ -55,12 +55,16 @@ class Settings(BaseSettings):
     # === P0/P1: USDT TRC-20 Single-Wallet Auto-Deposit (Testnet / Mainnet switchable) ===
     tron_network: str = "nile_testnet"  # "nile_testnet" | "mainnet"
     tron_receiver_address: str = "T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb"
+    tron_pinned_mainnet_receiver: str = ""
+    tron_qr_image_path: str = ""
+    tron_qr_sha256: str = ""
     tron_grid_api_key: str = ""
     tron_usdt_contract_mainnet: str = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
     tron_usdt_contract_testnet: str = "TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf"
     deposit_order_ttl_minutes: int = 30
     deposit_poll_interval_seconds: float = 10.0
     public_egress_ip: str = ""
+    support_telegram_handle: str = "nblol"
 
     # === P0: Email Verification & Forgot Password (SMTP; logs in dev when empty) ===
     smtp_host: str = ""
@@ -112,6 +116,15 @@ class Settings(BaseSettings):
         if self.tron_network.strip().lower() == "mainnet":
             return "https://api.trongrid.io"
         return "https://nile.trongrid.io"
+
+    @property
+    def normalized_support_telegram_handle(self) -> str:
+        clean = self.support_telegram_handle.strip().lstrip("@")
+        return clean or "nblol"
+
+    @property
+    def support_telegram_url(self) -> str:
+        return f"https://t.me/{self.normalized_support_telegram_handle}"
 
 
 @lru_cache
