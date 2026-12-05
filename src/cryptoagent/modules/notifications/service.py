@@ -1,4 +1,4 @@
-"""Telegram Bot alert dispatcher for deposits, rebates, reduce-only warnings, and kill switches."""
+"""Telegram Bot alert dispatcher for reduce-only warnings and risk kill switches."""
 
 from __future__ import annotations
 

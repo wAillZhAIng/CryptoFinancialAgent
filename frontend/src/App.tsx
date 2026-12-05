@@ -24,7 +24,6 @@ import {
   SUPPORT_TELEGRAM_URL,
   type AiRegimeSnapshot,
   type AiReviewReport,
-  type AuditLog,
   type BacktestRun,
   type BotInstance,
   type CreditAccount,
@@ -79,7 +78,6 @@ function AppShell() {
   const [policies, setPolicies] = useState<FeePolicy[]>([]);
   const [bots, setBots] = useState<BotInstance[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
-  const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [refSummary, setRefSummary] = useState<ReferralSummary | null>(null);
   const [refRecords, setRefRecords] = useState<RebateRecord[]>([]);
   const [refInvited, setRefInvited] = useState<InvitedUser[]>([]);
@@ -135,18 +133,16 @@ function AppShell() {
         setStrategies(st);
         setKeys(ks);
       } else if (page === "monitor") {
-        const [bs, ks, ords, lg, logs] = await Promise.all([
+        const [bs, ks, ords, lg] = await Promise.all([
           api.listBots(modeFilter),
           api.listKeys(),
           api.listOrders(60, modeFilter),
           api.ledger(60),
-          api.auditLogs(30),
         ]);
         setBots(bs);
         setKeys(ks);
         setOrders(ords);
         setLedger(lg);
-        setAuditLogs(logs);
         setSelectedBotId((prev) => (bs.some((b) => b.id === prev) ? prev : bs[0]?.id || ""));
       } else if (page === "backtest") {
         const [bts, revs] = await Promise.all([
@@ -571,7 +567,6 @@ function AppShell() {
               creditAccount={creditAccount}
               orders={orders}
               ledger={ledger}
-              auditLogs={auditLogs}
               onRefresh={refreshData}
               onToast={showToast}
             />

@@ -1,5 +1,3 @@
-import React from "react";
-
 export function EquitySparkline({
   points,
   height = 56,

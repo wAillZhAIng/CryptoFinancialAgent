@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import { useState } from "react";
 import {
   AlertTriangle,
   BookOpen,
@@ -124,7 +124,7 @@ export function TutorialPage({
               step: "STEP 1",
               title: "开启 2FA 与 Telegram 告警",
               icon: <ShieldCheck className="w-5 h-5 text-indigo-400" />,
-              desc: "强烈建议在「安全与管理」开启 Google Authenticator 动态验证码（2FA），并绑定您的 Telegram Chat ID，这样充值到账、燃料不足、触发风控都会秒级推送到手机。",
+              desc: "强烈建议在「安全与管理」开启 Google Authenticator 动态验证码（2FA），并绑定您的 Telegram Chat ID，这样燃料不足、触发风控都会秒级推送到手机。",
               actionText: "前往安全与告警设置 →",
               target: "security" as const,
             },

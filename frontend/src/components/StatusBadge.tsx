@@ -1,5 +1,3 @@
-import React from "react";
-
 const STYLES: Record<string, string> = {
   running: "bg-emerald-500/15 text-emerald-400 border-emerald-500/30",
   active: "bg-emerald-500/15 text-emerald-400 border-emerald-500/30",

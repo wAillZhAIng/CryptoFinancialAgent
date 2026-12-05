@@ -1,11 +1,10 @@
-import React, { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { OctagonX, Pause, Play, RefreshCw, ShieldAlert } from "lucide-react";
 import { StatusBadge } from "../components/StatusBadge";
 import { TradingChart } from "../components/TradingChart";
 import { useI18n } from "../i18n/translations";
 import {
   api,
-  type AuditLog,
   type BotInstance,
   type BotPosition,
   type Candle,
@@ -23,7 +22,6 @@ export function LiveMonitorPage({
   creditAccount,
   orders,
   ledger,
-  auditLogs: _auditLogs,
   onRefresh,
   onToast,
 }: {
@@ -34,11 +32,9 @@ export function LiveMonitorPage({
   creditAccount: CreditAccount | null;
   orders: Order[];
   ledger: LedgerEntry[];
-  auditLogs?: AuditLog[];
   onRefresh: () => Promise<void>;
   onToast: (msg: string, type?: "ok" | "err") => void;
 }) {
-  void _auditLogs;
   const { t } = useI18n();
   const bot = bots.find((b) => b.id === selectedBotId) || bots[0] || null;
   const exAcct = bot ? keys.find((k) => k.id === bot.exchange_account_id) : null;

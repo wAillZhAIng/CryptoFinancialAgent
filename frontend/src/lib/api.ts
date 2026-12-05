@@ -153,28 +153,6 @@ export interface Order {
   created_at: string;
 }
 
-export interface Fill {
-  id: number;
-  order_id: string;
-  exchange: string;
-  exchange_fill_id: string;
-  qty: string;
-  price: string;
-  quote_notional: string;
-  exchange_fee: string;
-  platform_fee_charged: string;
-  filled_at: string;
-}
-
-export interface AuditLog {
-  id: number;
-  action: string;
-  resource: string | null;
-  ip_addr: string | null;
-  metadata_json: Record<string, unknown> | null;
-  created_at: string;
-}
-
 export interface ReferralSummary {
   referral_code: string;
   rebate_rate_pct: string;
@@ -597,7 +575,6 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ code }),
     }),
-  adminListUsers: () => apiRequest<User[]>("/auth/admin/users"),
 
   // Market & Strategies
   tickers: () => apiRequest<Ticker[]>("/market/tickers"),
@@ -673,8 +650,6 @@ export const api = {
     apiRequest<Order[]>(
       `/orders?limit=${limit}${mode ? `&mode=${encodeURIComponent(mode)}` : ""}`
     ),
-  listFills: (limit = 60) => apiRequest<Fill[]>(`/fills?limit=${limit}`),
-  auditLogs: (limit = 30) => apiRequest<AuditLog[]>(`/audit/logs?limit=${limit}`),
 
   // Referrals & Fuel-Only Rebates
   referralSummary: () => apiRequest<ReferralSummary>("/referrals/summary"),
@@ -775,11 +750,6 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ user_email }),
     }),
-  adminSimulateChainTx: (amount: string, fake_contract = false) =>
-    apiRequest<{ tx_hash: string; matched_orders: number; unmatched_logged: number }>(
-      "/admin/deposits/simulate-tx",
-      { method: "POST", body: JSON.stringify({ amount, fake_contract }) }
-    ),
   adminTrialBalance: () => apiRequest<TrialBalanceReport>("/admin/finance/trial-balance"),
   adminUsdtReconcile: () => apiRequest<UsdtReconcileReport>("/admin/finance/usdt-reconcile"),
   createSupportTicket: (category: string, subject: string, message: string) =>
