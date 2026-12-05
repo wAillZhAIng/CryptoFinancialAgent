@@ -153,9 +153,10 @@ class AdminTopupRequest(BaseModel):
 
 class CreateBotRequest(BaseModel):
     exchange_account_id: uuid.UUID
-    strategy_name: str = "ping_pong_demo"
+    strategy_name: str = "simple_momentum"
     symbol: str = "BTC/USDT"
     market_type: str = "spot"
+    timeframe: str = Field(default="15m", pattern="^(15m|30m|1h|4h)$")
     mode: str = "paper"
     params_json: dict[str, Any] = Field(default_factory=lambda: {"order_qty": "0.02"})
     risk_config_json: dict[str, Any] = Field(
@@ -179,6 +180,7 @@ class BotResponse(BaseModel):
     strategy_name: str
     symbol: str
     market_type: str
+    timeframe: str = "15m"
     mode: str
     params_json: dict[str, Any]
     risk_config_json: dict[str, Any]
@@ -268,6 +270,23 @@ class StrategyCatalogItem(BaseModel):
     default_symbol: str
     default_params: dict[str, Any]
     sparkline: list[float]
+    benchmark_source: str = "simulated_benchmark"
+    default_timeframe: str = "15m"
+    default_market_type: str = "spot"
+    default_risk: dict[str, Any] = Field(default_factory=dict)
+    backtest_only: bool = False
+
+
+class CancelOrdersResponse(BaseModel):
+    bot_id: uuid.UUID
+    canceled_count: int
+
+
+class FlattenBotResponse(BaseModel):
+    bot: BotResponse
+    flattened: bool
+    reason: str
+    order_id: uuid.UUID | None = None
 
 
 class AuditLogResponse(BaseModel):

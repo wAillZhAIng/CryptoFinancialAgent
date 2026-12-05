@@ -108,14 +108,32 @@ export function LiveMonitorPage({
     }
   }
 
-  async function control(action: "start" | "stop" | "kill") {
+  async function control(action: "start" | "stop" | "cancel" | "flatten" | "kill") {
     if (!bot) return;
+    if (action === "flatten") {
+      const ok = window.confirm(
+        `确认紧急平仓 (Emergency Flatten) ${bot.symbol}？将撤销该机器人挂单并以 Reduce-Only 市价单平掉全部持仓后停止。`
+      );
+      if (!ok) return;
+    }
     setBusy(true);
     try {
-      if (action === "start") await api.startBot(bot.id);
-      else if (action === "stop") await api.stopBot(bot.id);
-      else await api.killBot(bot.id);
-      onToast(`Bot state updated (${action})`, "ok");
+      if (action === "start") {
+        await api.startBot(bot.id);
+        onToast("Bot started", "ok");
+      } else if (action === "stop") {
+        await api.stopBot(bot.id);
+        onToast("Bot stopped & open orders canceled", "ok");
+      } else if (action === "cancel") {
+        const res = await api.cancelBotOrders(bot.id);
+        onToast(`Canceled ${res.canceled_count} open order(s) for this bot`, "ok");
+      } else if (action === "flatten") {
+        const res = await api.flattenBot(bot.id);
+        onToast(`Emergency Flatten: ${res.reason} (flattened=${res.flattened})`, "ok");
+      } else {
+        await api.killBot(bot.id);
+        onToast("Kill switch engaged (circuit_broken)", "ok");
+      }
       await onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Action failed", "err");
@@ -155,6 +173,11 @@ export function LiveMonitorPage({
               {exAcct.exchange.toUpperCase()} · UID:{exAcct.exchange_uid}
             </span>
           )}
+          {bot && (
+            <span className="text-[11px] font-mono px-2 py-1 rounded-md bg-indigo-500/15 border border-indigo-500/30 text-indigo-300">
+              {bot.market_type.toUpperCase()} · TF {bot.timeframe || "15m"}
+            </span>
+          )}
           {bot && <StatusBadge value={bot.state} />}
         </div>
 
@@ -189,6 +212,20 @@ export function LiveMonitorPage({
             >
               {bot.state === "running" ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
               {bot.state === "running" ? t("btnStop") : t("btnStart")}
+            </button>
+            <button
+              disabled={busy}
+              onClick={() => control("cancel")}
+              className="px-3 py-1.5 rounded-lg bg-amber-600/20 hover:bg-amber-600/35 border border-amber-500/40 text-amber-300 text-xs font-semibold cursor-pointer"
+            >
+              Cancel Orders
+            </button>
+            <button
+              disabled={busy}
+              onClick={() => control("flatten")}
+              className="px-3 py-1.5 rounded-lg bg-orange-600/25 hover:bg-orange-600/40 border border-orange-500/50 text-orange-200 text-xs font-semibold cursor-pointer"
+            >
+              Flatten
             </button>
             <button
               disabled={busy}

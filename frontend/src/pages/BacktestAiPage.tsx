@@ -200,13 +200,23 @@ export function BacktestAiPage({
                 <label className="block text-[11px] text-slate-400 mb-1">{t("colStrategy")}</label>
                 <select
                   value={strategyName}
-                  onChange={(e) => setStrategyName(e.target.value)}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setStrategyName(next);
+                    if (next === "funding_carry") {
+                      setMarketType("perp");
+                      setTimeframe("1h");
+                      setOrderPct("80");
+                      setSizingMode("pct");
+                    }
+                  }}
                   className="w-full px-3 py-2 rounded-xl bg-[#0b0e14] border border-[#24304a]"
                 >
-                  <option value="simple_momentum">simple_momentum</option>
-                  <option value="rsi_mean_reversion">rsi_mean_reversion</option>
-                  <option value="grid_neutral">grid_neutral (网格震荡)</option>
-                  <option value="dca_smart">dca_smart (智能定投马丁)</option>
+                  <option value="funding_carry">funding_carry (期现资金费率套利 · 低回撤)</option>
+                  <option value="simple_momentum">simple_momentum (V4 多周期动量)</option>
+                  <option value="rsi_mean_reversion">rsi_mean_reversion (V4 ADX+RSI回归)</option>
+                  <option value="grid_neutral">grid_neutral (V4 固定锚点ATR网格)</option>
+                  <option value="dca_smart">dca_smart (V4 ATR风险预算定投)</option>
                 </select>
               </div>
               <div>
@@ -379,6 +389,11 @@ export function BacktestAiPage({
                       {displayedRun.metrics_json.bars} bars · {displayedRun.metrics_json.total_trades} closed trades ·{" "}
                       ${Number(displayedRun.metrics_json.initial_capital || 10000).toFixed(0)} → $
                       {Number(displayedRun.metrics_json.final_equity || 10000).toFixed(2)}
+                      {displayedRun.metrics_json.execution_model && (
+                        <span className="ml-2 px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 font-mono text-[10px]">
+                          Next-Bar Open + H/L TP/SL
+                        </span>
+                      )}
                     </p>
                   </div>
                   <span className="text-xs font-mono text-amber-300">
@@ -400,24 +415,63 @@ export function BacktestAiPage({
                       {t("btFullSample")}
                     </div>
                     <div>{t("btTotalReturn")}: <b>{displayedRun.metrics_json.total_return_pct}%</b></div>
+                    <div>CAGR: <b>{displayedRun.metrics_json.cagr_pct ?? displayedRun.metrics_json.apr_pct}%</b></div>
                     <div>{t("maxDrawdown")}: <b>-{displayedRun.metrics_json.max_drawdown_pct}%</b></div>
                     <div>{t("sharpeRatio")}: <b>{displayedRun.metrics_json.sharpe_ratio}</b></div>
                     <div>{t("btWinRate")}: <b>{displayedRun.metrics_json.win_rate_pct}%</b></div>
+                    <div>
+                      PF:{" "}
+                      <b>
+                        {displayedRun.metrics_json.profit_factor_status === "no_losses"
+                          ? "∞ (0 loss)"
+                          : displayedRun.metrics_json.profit_factor_status === "no_trades"
+                            ? "N/A"
+                            : displayedRun.metrics_json.profit_factor}
+                      </b>
+                    </div>
                   </div>
                   <div className="rounded-xl bg-[#0b0e14] border border-teal-500/40 p-3">
                     <div className="text-[10px] text-teal-300 font-bold uppercase mb-1">
-                      {t("btOosSample")}
+                      Walk-Forward OOS
                     </div>
-                    <div>{t("btTotalReturn")}: <b>{displayedRun.oos_metrics_json.total_return_pct}%</b></div>
-                    <div>{t("maxDrawdown")}: <b>-{displayedRun.oos_metrics_json.max_drawdown_pct}%</b></div>
-                    <div>{t("sharpeRatio")}: <b>{displayedRun.oos_metrics_json.sharpe_ratio}</b></div>
-                    <div>{t("btWinRate")}: <b>{displayedRun.oos_metrics_json.win_rate_pct}%</b></div>
+                    {displayedRun.oos_metrics_json.oos_valid === false ? (
+                      <div className="text-amber-300 text-[11px]">
+                        OOS invalid ({String(displayedRun.oos_metrics_json.reason || "short")})
+                      </div>
+                    ) : (
+                      <>
+                        <div>{t("btTotalReturn")}: <b>{displayedRun.oos_metrics_json.total_return_pct}%</b></div>
+                        <div>{t("maxDrawdown")}: <b>-{displayedRun.oos_metrics_json.max_drawdown_pct}%</b></div>
+                        <div>{t("sharpeRatio")}: <b>{displayedRun.oos_metrics_json.sharpe_ratio}</b></div>
+                        <div>{t("btWinRate")}: <b>{displayedRun.oos_metrics_json.win_rate_pct}%</b></div>
+                        {Number(displayedRun.oos_metrics_json.folds_total || 0) > 0 && (
+                          <div>
+                            Folds Passed:{" "}
+                            <b>
+                              {displayedRun.oos_metrics_json.folds_passed}/
+                              {displayedRun.oos_metrics_json.folds_total}
+                            </b>
+                          </div>
+                        )}
+                      </>
+                    )}
                   </div>
                 </div>
                 <div className="rounded-xl bg-[#0b0e14] border border-[#1f283d] p-3 space-y-1 text-[11px] text-slate-300">
-                  <div>Exchange Fees: ${displayedRun.metrics_json.exchange_fees_usd}</div>
-                  <div>Platform Credits: ${displayedRun.metrics_json.platform_fees_usd}</div>
-                  <div>Perp Funding: ${displayedRun.metrics_json.funding_fees_usd}</div>
+                  <div>
+                    Expectancy: <b>${Number(displayedRun.metrics_json.expectancy_usd || 0).toFixed(4)}</b>/trade ·
+                    Payoff: <b>{Number(displayedRun.metrics_json.payoff_ratio || 0).toFixed(2)}x</b>
+                  </div>
+                  <div>
+                    Long PnL: <b>${Number(displayedRun.metrics_json.long_pnl_usd || 0).toFixed(2)}</b> ·
+                    Short PnL: <b>${Number(displayedRun.metrics_json.short_pnl_usd || 0).toFixed(2)}</b>
+                  </div>
+                  <div>
+                    Exchange: ${displayedRun.metrics_json.exchange_fees_usd} · Platform: ${displayedRun.metrics_json.platform_fees_usd}
+                  </div>
+                  <div>
+                    Funding Net: ${Number(displayedRun.metrics_json.funding_pnl_usd ?? -Number(displayedRun.metrics_json.funding_fees_usd || 0)).toFixed(4)}
+                  </div>
                 </div>
                 {Number(displayedRun.metrics_json.skipped_buys_insufficient_cash || 0) > 0 && (
                   <div className="rounded-xl bg-amber-500/10 border border-amber-500/40 p-2.5 text-[11px] text-amber-200">
@@ -618,6 +672,28 @@ export function BacktestAiPage({
                       </span>
                       <span>{new Date(rep.created_at).toLocaleString()}</span>
                     </div>
+                    {rep.metrics_json && (
+                      <div className="grid grid-cols-4 gap-2 text-[11px] tabular-nums bg-[#111622] border border-[#1f283d] rounded-lg p-2">
+                        <div>
+                          <div className="text-[9px] text-slate-400">Net PnL</div>
+                          <div className={Number(rep.metrics_json.net_pnl_usd || 0) >= 0 ? "font-bold text-emerald-400" : "font-bold text-rose-400"}>
+                            ${Number(rep.metrics_json.net_pnl_usd || 0).toFixed(2)}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[9px] text-slate-400">Win Rate</div>
+                          <div className="font-bold text-slate-100">{Number(rep.metrics_json.win_rate_pct || 0).toFixed(1)}%</div>
+                        </div>
+                        <div>
+                          <div className="text-[9px] text-slate-400">Expectancy</div>
+                          <div className="font-bold text-slate-100">${Number(rep.metrics_json.expectancy_usd || 0).toFixed(3)}</div>
+                        </div>
+                        <div>
+                          <div className="text-[9px] text-slate-400">Max DD</div>
+                          <div className="font-bold text-rose-300">-{Number(rep.metrics_json.max_drawdown_pct || 0).toFixed(2)}%</div>
+                        </div>
+                      </div>
+                    )}
                     <div className="text-xs text-slate-200 leading-relaxed space-y-1">
                       {renderMiniMarkdown(rep.summary_md)}
                     </div>

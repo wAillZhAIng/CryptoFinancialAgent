@@ -44,6 +44,16 @@ async def run_backtest(
         )
     policy = await get_fee_policy(db, user.plan_tier)
     lev = body.leverage if body.market_type == "perp" else 1
+    if body.strategy_name == "funding_carry":
+        lev = max(1, body.leverage)  # perp hedge-leg leverage
+    funding_rates = None
+    if body.market_type == "perp" or body.strategy_name == "funding_carry":
+        try:
+            funding_rates = await container.market_hub.fetch_historical_funding_rates(
+                body.symbol, lookback_days=body.lookback_days
+            )
+        except Exception:
+            funding_rates = None
     cfg = BacktestConfig(
         strategy_name=body.strategy_name,
         symbol=body.symbol.upper(),
@@ -58,15 +68,27 @@ async def run_backtest(
         oos_ratio=body.oos_ratio,
         leverage=lev,
         lookback_days=body.lookback_days,
+        funding_rates=funding_rates,
     )
     try:
         candles = await container.market_hub.fetch_historical_candles(
             body.symbol,
             timeframe=body.timeframe,
             lookback_days=body.lookback_days,
+            market_type=body.market_type,
         )
+        hub = container.market_hub
+        meta = {
+            "data_source": hub.last_history_source,
+            "data_bars": len(candles),
+            "data_coverage_pct": (
+                round(min(100.0, len(candles) / hub.last_history_expected * 100.0), 1)
+                if hub.last_history_expected
+                else 100.0
+            ),
+        }
         run, output = await execute_and_persist_backtest(
-            db, user=user, candles=candles, cfg=cfg
+            db, user=user, candles=candles, cfg=cfg, meta=meta
         )
     except ValueError as exc:
         raise HTTPException(
@@ -112,7 +134,7 @@ async def list_backtest_runs(
             metrics_json=r.metrics_json,
             oos_metrics_json=r.oos_metrics_json,
             equity_curve_json=r.equity_curve_json,
-            trades=[],
+            trades=list(r.trades_json or []),
             created_at=r.created_at,
         )
         for r in rows
@@ -156,7 +178,11 @@ async def create_ai_review(
 ) -> AiReviewReportResponse:
     try:
         report = await generate_daily_review(
-            db, user=user, settings=container.settings, period_days=body.period_days
+            db,
+            user=user,
+            settings=container.settings,
+            period_days=body.period_days,
+            market_hub=container.market_hub,
         )
     except AiQuotaError as err:
         raise HTTPException(

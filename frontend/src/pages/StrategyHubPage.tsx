@@ -35,16 +35,19 @@ export function StrategyHubPage({
   const [selectedKeyId, setSelectedKeyId] = useState<string>(activeKeys[0]?.id || "");
   const [botMode, setBotMode] = useState<"paper" | "testnet" | "live">("live");
   const [marketType, setMarketType] = useState<"spot" | "perp">("spot");
+  const [timeframe, setTimeframe] = useState<"15m" | "30m" | "1h" | "4h">("1h");
   const [symbol, setSymbol] = useState<string>("BTC/USDT");
   const [sizingMode, setSizingMode] = useState<"pct" | "qty">("pct");
   const [orderPct, setOrderPct] = useState<string>("25");
   const [capitalAlloc, setCapitalAlloc] = useState<string>("2000");
   const [orderQty, setOrderQty] = useState<string>("0.005");
   const [maxNotional, setMaxNotional] = useState<string>("10000");
-  const [takeProfitPct, setTakeProfitPct] = useState<string>("4.0");
+  const [maxDailyLoss, setMaxDailyLoss] = useState<string>("500");
+  const [maxDrawdownPct, setMaxDrawdownPct] = useState<string>("15");
+  const [takeProfitPct, setTakeProfitPct] = useState<string>("8.0");
   const [stopLossPct, setStopLossPct] = useState<string>("2.5");
-  const [trailingStopPct, setTrailingStopPct] = useState<string>("1.5");
-  const [leverage, setLeverage] = useState<string>("1");
+  const [trailingStopPct, setTrailingStopPct] = useState<string>("1.8");
+  const [leverage, setLeverage] = useState<string>("2");
   const [launching, setLaunching] = useState(false);
 
   const effectiveKeyId = selectedKeyId || activeKeys[0]?.id || "";
@@ -59,6 +62,19 @@ export function StrategyHubPage({
     setSymbol(item.default_symbol);
     const q = item.default_params?.order_qty;
     if (q) setOrderQty(String(q));
+    const pct = item.default_params?.order_pct_equity;
+    if (pct) setOrderPct(String(pct));
+    if (item.default_timeframe && ["15m", "30m", "1h", "4h"].includes(item.default_timeframe)) {
+      setTimeframe(item.default_timeframe as "15m" | "30m" | "1h" | "4h");
+    }
+    if (item.default_market_type === "perp" || item.default_market_type === "spot") {
+      setMarketType(item.default_market_type);
+    }
+    if (item.default_risk) {
+      if (item.default_risk.take_profit_pct !== undefined) setTakeProfitPct(item.default_risk.take_profit_pct);
+      if (item.default_risk.stop_loss_pct !== undefined) setStopLossPct(item.default_risk.stop_loss_pct);
+      if (item.default_risk.trailing_stop_pct !== undefined) setTrailingStopPct(item.default_risk.trailing_stop_pct);
+    }
   }
 
   async function handleLaunch(e: React.FormEvent) {
@@ -91,6 +107,7 @@ export function StrategyHubPage({
         strategy_name: selectedStrat,
         symbol,
         market_type: marketType,
+        timeframe,
         mode: targetMode,
         params_json: {
           ...(currentStrat?.default_params || {}),
@@ -100,6 +117,8 @@ export function StrategyHubPage({
         },
         risk_config_json: {
           max_order_notional: maxNotional,
+          max_daily_loss_usd: maxDailyLoss,
+          max_account_drawdown_pct: maxDrawdownPct,
           capital_allocation_usd: capitalAlloc,
           take_profit_pct: takeProfitPct,
           stop_loss_pct: stopLossPct,
@@ -130,6 +149,7 @@ export function StrategyHubPage({
         <div className="flex flex-wrap gap-2">
           {[
             { id: "All", label: t("filterAll") },
+            { id: "Arbitrage", label: "套利 / Carry" },
             { id: "Trend", label: t("filterTrend") },
             { id: "Grid", label: t("filterGrid") },
             { id: "DCA", label: "DCA 定投" },
@@ -166,9 +186,14 @@ export function StrategyHubPage({
                     <h3 className="font-semibold text-base text-slate-100">{item.title}</h3>
                     <p className="text-[11px] text-slate-400 mt-0.5">{item.description}</p>
                   </div>
-                  <span className="px-2 py-0.5 rounded-md text-[11px] font-medium bg-[#1a2236] text-indigo-300 border border-[#2a3654]">
-                    {item.category}
-                  </span>
+                  <div className="flex flex-col items-end gap-1 shrink-0">
+                    <span className="px-2 py-0.5 rounded-md text-[11px] font-medium bg-[#1a2236] text-indigo-300 border border-[#2a3654]">
+                      {item.category}
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded text-[9px] font-mono bg-[#0b0e14] text-slate-400 border border-[#1f283d]">
+                      {item.benchmark_source === "live_benchmark" ? "Real Bench" : "Sim Bench"}
+                    </span>
+                  </div>
                 </div>
 
                 <div className="my-3">
@@ -363,21 +388,34 @@ export function StrategyHubPage({
             </div>
           </div>
 
-          {/* Market Type & Leverage + TP / SL / Trailing Stop Guardrails */}
-          <div className="grid grid-cols-2 gap-2.5">
+          {/* Market Type, Timeframe & Leverage + Account Risk + TP/SL */}
+          <div className="grid grid-cols-3 gap-2">
             <div>
-              <label className="block text-[11px] text-slate-400 mb-1">市场类型 (Spot / Perp)</label>
+              <label className="block text-[10px] text-slate-400 mb-1">市场 (Spot/Perp)</label>
               <select
                 value={marketType}
                 onChange={(e) => setMarketType(e.target.value as "spot" | "perp")}
-                className="w-full px-3 py-2 rounded-xl bg-[#0b0e14] border border-[#24304a] text-xs focus:border-indigo-500 focus:outline-none"
+                className="w-full px-2 py-2 rounded-xl bg-[#0b0e14] border border-[#24304a] text-xs focus:border-indigo-500 focus:outline-none"
               >
-                <option value="spot">现货 Spot (1x)</option>
-                <option value="perp">永续合约 Perp</option>
+                <option value="spot">Spot (1x)</option>
+                <option value="perp">Perp 合约</option>
               </select>
             </div>
             <div>
-              <label className="block text-[11px] text-slate-400 mb-1">杠杆倍数 (合约生效)</label>
+              <label className="block text-[10px] text-slate-400 mb-1">K线周期 (闭柱)</label>
+              <select
+                value={timeframe}
+                onChange={(e) => setTimeframe(e.target.value as "15m" | "30m" | "1h" | "4h")}
+                className="w-full px-2 py-2 rounded-xl bg-[#0b0e14] border border-[#24304a] text-xs focus:border-indigo-500 focus:outline-none"
+              >
+                <option value="15m">15m</option>
+                <option value="30m">30m</option>
+                <option value="1h">1h</option>
+                <option value="4h">4h</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[10px] text-slate-400 mb-1">杠杆 (合约)</label>
               <input
                 type="number"
                 min="1"
@@ -386,7 +424,32 @@ export function StrategyHubPage({
                 disabled={marketType === "spot"}
                 value={marketType === "spot" ? "1" : leverage}
                 onChange={(e) => setLeverage(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl bg-[#0b0e14] border border-[#24304a] text-xs tabular-nums disabled:opacity-50 focus:border-indigo-500 focus:outline-none"
+                className="w-full px-2.5 py-2 rounded-xl bg-[#0b0e14] border border-[#24304a] text-xs tabular-nums disabled:opacity-50 focus:border-indigo-500 focus:outline-none"
+              />
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="block text-[10px] text-slate-400 mb-1">日最大亏损限额 ($)</label>
+              <input
+                type="number"
+                min="0"
+                step="50"
+                value={maxDailyLoss}
+                onChange={(e) => setMaxDailyLoss(e.target.value)}
+                className="w-full px-2.5 py-1.5 rounded-xl bg-[#0b0e14] border border-[#24304a] text-xs tabular-nums focus:border-indigo-500 focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="block text-[10px] text-slate-400 mb-1">账户最大回撤熔断 (%)</label>
+              <input
+                type="number"
+                min="0"
+                max="100"
+                step="1"
+                value={maxDrawdownPct}
+                onChange={(e) => setMaxDrawdownPct(e.target.value)}
+                className="w-full px-2.5 py-1.5 rounded-xl bg-[#0b0e14] border border-[#24304a] text-xs tabular-nums focus:border-indigo-500 focus:outline-none"
               />
             </div>
           </div>

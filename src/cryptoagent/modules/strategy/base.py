@@ -42,7 +42,17 @@ STRATEGY_DEFAULT_RISK: dict[str, dict[str, Decimal]] = {
         "trailing_stop_pct": Decimal("1.5"),
         "trailing_arm_pct": Decimal("1.5"),
     },
+    # Delta-neutral carry harvests funding continuously: no TP/trailing, wide catastrophe SL.
+    "funding_carry": {
+        "take_profit_pct": Decimal("0"),
+        "stop_loss_pct": Decimal("5.0"),
+        "trailing_stop_pct": Decimal("0"),
+        "trailing_arm_pct": Decimal("0"),
+    },
 }
+
+# Strategies that cannot be deployed as live/paper bots yet (research & backtest only).
+BACKTEST_ONLY_STRATEGIES: frozenset[str] = frozenset({"funding_carry"})
 
 
 def _ema_series(vals: list[float], span: int) -> list[float]:
@@ -97,6 +107,101 @@ def _macro_context(closes: list[float]) -> dict[str, Any]:
     }
 
 
+def _ohlc_arrays(candles: list[Any] | None) -> tuple[list[float], list[float], list[float]]:
+    if not candles:
+        return [], [], []
+    return (
+        [float(c.high) for c in candles],
+        [float(c.low) for c in candles],
+        [float(c.close) for c in candles],
+    )
+
+
+def _atr_pct(candles: list[Any] | None, closes: list[float], period: int = 14) -> float:
+    """ATR as % of price. Uses true OHLC range when available, else close-to-close proxy."""
+    px = closes[-1] if closes else 0.0
+    if px <= 0:
+        return 0.0
+    highs, lows, cl = _ohlc_arrays(candles)
+    if len(cl) >= period + 1:
+        trs = [
+            max(
+                highs[i] - lows[i],
+                abs(highs[i] - cl[i - 1]),
+                abs(lows[i] - cl[i - 1]),
+            )
+            for i in range(1, len(cl))
+        ]
+        atr = sum(trs[:period]) / period
+        for tr in trs[period:]:
+            atr = (atr * (period - 1) + tr) / period
+        return atr / px * 100.0
+    if len(closes) >= period + 1:
+        moves = [abs(closes[i] - closes[i - 1]) for i in range(len(closes) - period, len(closes))]
+        return (sum(moves) / period) / px * 100.0
+    return 0.0
+
+
+def _adx(candles: list[Any] | None, period: int = 14) -> float:
+    """Wilder ADX trend strength; neutral 25.0 when OHLC history is unavailable."""
+    highs, lows, cl = _ohlc_arrays(candles)
+    n = len(cl)
+    if n < 2 * period + 2:
+        return 25.0
+    plus_dm: list[float] = []
+    minus_dm: list[float] = []
+    trs: list[float] = []
+    for i in range(1, n):
+        up = highs[i] - highs[i - 1]
+        down = lows[i - 1] - lows[i]
+        plus_dm.append(up if (up > down and up > 0) else 0.0)
+        minus_dm.append(down if (down > up and down > 0) else 0.0)
+        trs.append(
+            max(highs[i] - lows[i], abs(highs[i] - cl[i - 1]), abs(lows[i] - cl[i - 1]))
+        )
+    atr = sum(trs[:period])
+    pdm = sum(plus_dm[:period])
+    mdm = sum(minus_dm[:period])
+    dxs: list[float] = []
+    for i in range(period, len(trs)):
+        atr = atr - atr / period + trs[i]
+        pdm = pdm - pdm / period + plus_dm[i]
+        mdm = mdm - mdm / period + minus_dm[i]
+        if atr <= 0:
+            dxs.append(0.0)
+            continue
+        pdi = 100.0 * pdm / atr
+        mdi = 100.0 * mdm / atr
+        denom = pdi + mdi
+        dxs.append(100.0 * abs(pdi - mdi) / denom if denom > 0 else 0.0)
+    if len(dxs) < period:
+        return 25.0
+    adx = sum(dxs[:period]) / period
+    for dx in dxs[period:]:
+        adx = (adx * (period - 1) + dx) / period
+    return adx
+
+
+def _higher_tf_bias(closes: list[float], factor: int = 4) -> tuple[bool, bool]:
+    """(bull_ok, bear_ok) from EMA12/34 of closes sampled every `factor` bars (no lookahead)."""
+    if len(closes) < factor * 20:
+        return True, True  # insufficient history: do not block
+    htf = closes[::-1][::factor][::-1]
+    fast = _ema_series(htf, 12)[-1]
+    slow = _ema_series(htf, 34)[-1]
+    return fast > slow, fast < slow
+
+
+def _volume_confirmed(candles: list[Any] | None, lookback: int = 20) -> bool:
+    if not candles or len(candles) < lookback + 1:
+        return True
+    vols = [float(c.volume) for c in candles]
+    avg = sum(vols[-lookback - 1 : -1]) / lookback
+    if avg <= 0:
+        return True
+    return vols[-1] >= 0.9 * avg
+
+
 class BaseStrategy(ABC):
     name: str
 
@@ -107,6 +212,7 @@ class BaseStrategy(ABC):
         price_history: list[Decimal],
         current_position_qty: Decimal,
         params: dict[str, Any],
+        candles: list[Any] | None = None,
     ) -> TradeSignal:
         raise NotImplementedError
 
@@ -122,6 +228,7 @@ class SimpleMomentumStrategy(BaseStrategy):
         price_history: list[Decimal],
         current_position_qty: Decimal,
         params: dict[str, Any],
+        candles: list[Any] | None = None,
     ) -> TradeSignal:
         order_qty = Decimal(str(params.get("order_qty", "0.01")))
         if order_qty <= 0:
@@ -137,13 +244,28 @@ class SimpleMomentumStrategy(BaseStrategy):
         lo20 = min(closes[-21:-1])
 
         if current_position_qty == 0:
-            if ctx["bull_trend"] and px >= hi20 * 0.998:
+            # V4 quality gates: higher-TF alignment, ADX trend strength, volume confirmation
+            htf_bull, htf_bear = _higher_tf_bias([float(p) for p in price_history[-480:]])
+            adx = _adx(candles)
+            vol_ok = _volume_confirmed(candles)
+            if ctx["bull_trend"] and px >= hi20 * 0.998 and htf_bull and adx >= 18.0 and vol_ok:
                 return TradeSignal(
-                    "buy", order_qty, f"mom_bull_breakout(gap={ctx['trend_gap']:+.2f}%)"
+                    "buy",
+                    order_qty,
+                    f"mom_bull_breakout(gap={ctx['trend_gap']:+.2f}%,adx={adx:.0f})",
                 )
-            if mtype == "perp" and ctx["bear_trend"] and px <= lo20 * 1.002:
+            if (
+                mtype == "perp"
+                and ctx["bear_trend"]
+                and px <= lo20 * 1.002
+                and htf_bear
+                and adx >= 18.0
+                and vol_ok
+            ):
                 return TradeSignal(
-                    "sell", order_qty, f"mom_bear_breakdown(gap={ctx['trend_gap']:+.2f}%)"
+                    "sell",
+                    order_qty,
+                    f"mom_bear_breakdown(gap={ctx['trend_gap']:+.2f}%,adx={adx:.0f})",
                 )
         elif current_position_qty > 0 and f1 < s1 * 0.998:
             return TradeSignal("sell", current_position_qty, "mom_exit_long")
@@ -163,6 +285,7 @@ class PingPongDemoStrategy(BaseStrategy):
         price_history: list[Decimal],
         current_position_qty: Decimal,
         params: dict[str, Any],
+        candles: list[Any] | None = None,
     ) -> TradeSignal:
         order_qty = Decimal(str(params.get("order_qty", "0.01")))
         if current_position_qty <= 0:
@@ -181,6 +304,7 @@ class RsiMeanReversionStrategy(BaseStrategy):
         price_history: list[Decimal],
         current_position_qty: Decimal,
         params: dict[str, Any],
+        candles: list[Any] | None = None,
     ) -> TradeSignal:
         period = max(4, int(params.get("rsi_period", 14)))
         order_qty = Decimal(str(params.get("order_qty", "0.02")))
@@ -201,11 +325,16 @@ class RsiMeanReversionStrategy(BaseStrategy):
         mu = sum(win20) / 20.0
         sd = math.sqrt(sum((x - mu) ** 2 for x in win20) / 20.0)
         z = (px - mu) / sd if sd > 1e-9 else 0.0
+        adx = _adx(candles)
+        ranging = adx <= 32.0  # mean reversion only in non-trending regimes (or capitulation)
 
         if current_position_qty == 0:
-            if (r_prev <= 30.0 and r_curr > r_prev and z <= -1.2) and (
-                not ctx["bear_trend"] or r_prev <= 20.0
-            ):
+            if (
+                r_prev <= 30.0
+                and r_curr > r_prev
+                and z <= -1.2
+                and (ranging or r_prev <= 20.0)
+            ) and (not ctx["bear_trend"] or r_prev <= 20.0):
                 return TradeSignal("buy", order_qty, f"rsi_bb_long(rsi={r_curr:.1f},z={z:.2f})")
             if (
                 mtype == "perp"
@@ -223,6 +352,7 @@ class RsiMeanReversionStrategy(BaseStrategy):
                 and r_prev >= 68.0
                 and r_curr < r_prev
                 and z >= 1.2
+                and (ranging or r_prev >= 80.0)
             ):
                 return TradeSignal(
                     "sell", order_qty, f"rsi_bb_short(rsi={r_curr:.1f},z={z:.2f})"
@@ -249,6 +379,7 @@ class GridNeutralStrategy(BaseStrategy):
         price_history: list[Decimal],
         current_position_qty: Decimal,
         params: dict[str, Any],
+        candles: list[Any] | None = None,
     ) -> TradeSignal:
         order_qty = Decimal(str(params.get("order_qty", "0.02")))
         if order_qty <= 0:
@@ -265,6 +396,9 @@ class GridNeutralStrategy(BaseStrategy):
         if step_pct > 0.2:
             # Handle percentage input like "1.5" gracefully
             step_pct = step_pct / 100.0
+        # V4: ATR-adaptive spacing so fees never swallow grid profit and volatility widens levels
+        atr_frac = _atr_pct(candles, closes) / 100.0
+        step_pct = max(step_pct, 0.006, atr_frac * 1.2)
         anchor_cfg = float(params.get("_runtime_grid_anchor", 0) or 0)
         anchor = anchor_cfg if anchor_cfg > 0 else px
         entry_cfg = float(params.get("_runtime_entry_price", 0) or 0)
@@ -320,6 +454,7 @@ class DcaSmartStrategy(BaseStrategy):
         price_history: list[Decimal],
         current_position_qty: Decimal,
         params: dict[str, Any],
+        candles: list[Any] | None = None,
     ) -> TradeSignal:
         order_qty = Decimal(str(params.get("order_qty", "0.02")))
         if order_qty <= 0:
@@ -338,6 +473,13 @@ class DcaSmartStrategy(BaseStrategy):
         prev_px = closes[-2]
         entry_cfg = float(params.get("_runtime_entry_price", 0) or 0)
         entry = entry_cfg if entry_cfg > 0 else px
+        # V4: ATR-adaptive layer spacing (never tighter than configured drop)
+        step_drop_pct = max(step_drop_pct, _atr_pct(candles, closes) / 100.0 * 1.3)
+        # V4: strict trend-invalidation exits for layered positions
+        if current_position_qty > 0 and ctx["bear_trend"] and px < ctx["s1"] * 0.99:
+            return TradeSignal("sell", current_position_qty, "dca_trend_invalid_exit")
+        if current_position_qty < 0 and ctx["bull_trend"] and px > ctx["s1"] * 1.01:
+            return TradeSignal("buy", abs(current_position_qty), "dca_trend_invalid_cover")
 
         if current_position_qty == 0:
             if ctx["bull_trend"] and px <= f1 * 1.001 and px > prev_px:
@@ -373,7 +515,45 @@ class DcaSmartStrategy(BaseStrategy):
         return TradeSignal(None, Decimal("0"), f"dca_holding_short_{layers}")
 
 
+class FundingCarryStrategy(BaseStrategy):
+    """Delta-neutral Spot-long + Perp-short funding carry (backtest/research only).
+
+    Signals: buy = open the hedged pair, sell = close both legs. Directional price risk is
+    hedged away; returns come from collected 8h funding minus two-leg friction.
+    """
+
+    name = "funding_carry"
+
+    def evaluate(
+        self,
+        *,
+        price_history: list[Decimal],
+        current_position_qty: Decimal,
+        params: dict[str, Any],
+        candles: list[Any] | None = None,
+    ) -> TradeSignal:
+        latest = float(params.get("_runtime_funding_rate_8h", 0) or 0)
+        avg3 = float(params.get("_runtime_funding_avg_3", latest) or latest)
+        min_ann = float(params.get("min_annualized_funding_pct", 8.0) or 8.0)
+        exit_bps = float(params.get("exit_funding_8h_bps", -0.5) or -0.5)
+        order_qty = Decimal(str(params.get("order_qty", "1") or "1"))
+        if order_qty <= 0:
+            order_qty = Decimal("1")
+        annualized_pct = avg3 * 3.0 * 365.0 * 100.0
+
+        if current_position_qty == 0:
+            if latest > 0 and annualized_pct >= min_ann:
+                return TradeSignal("buy", order_qty, f"carry_open(ann={annualized_pct:.1f}%)")
+            return TradeSignal(None, Decimal("0"), f"carry_wait(ann={annualized_pct:.1f}%)")
+        if avg3 <= exit_bps / 10000.0:
+            return TradeSignal(
+                "sell", abs(current_position_qty), f"carry_exit(avg_funding={avg3 * 1e4:.2f}bps)"
+            )
+        return TradeSignal(None, Decimal("0"), f"carry_hold(ann={annualized_pct:.1f}%)")
+
+
 STRATEGY_REGISTRY: dict[str, BaseStrategy] = {
+    FundingCarryStrategy.name: FundingCarryStrategy(),
     SimpleMomentumStrategy.name: SimpleMomentumStrategy(),
     RsiMeanReversionStrategy.name: RsiMeanReversionStrategy(),
     GridNeutralStrategy.name: GridNeutralStrategy(),

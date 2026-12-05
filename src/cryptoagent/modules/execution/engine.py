@@ -7,6 +7,7 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from decimal import Decimal
 
 from sqlalchemy import select
@@ -50,8 +51,13 @@ from cryptoagent.modules.execution.reconciler import (
 from cryptoagent.modules.iam.service import record_audit_log
 from cryptoagent.modules.market_data.hub import MarketDataHub
 from cryptoagent.modules.notifications.service import notify_user_event
+from cryptoagent.modules.portfolio.service import compute_account_risk_stats
 from cryptoagent.modules.risk.engine import RiskFirewall
-from cryptoagent.modules.strategy.base import TradeSignal, get_strategy
+from cryptoagent.modules.strategy.base import (
+    STRATEGY_DEFAULT_RISK,
+    TradeSignal,
+    get_strategy,
+)
 
 logger = logging.getLogger(__name__)
 _HOLD_SLIPPAGE_BUFFER = Decimal("1.02")
@@ -98,6 +104,14 @@ class ExecutionEngine:
         self._last_reconcile_ts = 0.0
         self._last_regime_ts = 0.0
         self._last_deposit_poll_ts = 0.0
+        self._bot_locks: dict[uuid.UUID, asyncio.Lock] = {}
+
+    def _get_bot_lock(self, bot_id: uuid.UUID) -> asyncio.Lock:
+        lock = self._bot_locks.get(bot_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._bot_locks[bot_id] = lock
+        return lock
 
     def _resolve_adapter(
         self, bot: BotInstance, account: ExchangeAccount
@@ -150,7 +164,10 @@ class ExecutionEngine:
                 if self._rate_limiter is not None:
                     lock_ttl = max(20, int(interval * 3))
                     is_leader = await self._rate_limiter.acquire_leader_lock(
-                        "worker_loop", self._worker_token, ttl_seconds=lock_ttl
+                        "worker_loop",
+                        self._worker_token,
+                        ttl_seconds=lock_ttl,
+                        fail_closed=(self._settings.app_env == "production"),
                     )
                     if not is_leader:
                         try:
@@ -297,29 +314,85 @@ class ExecutionEngine:
             logger.warning("Failed fetching live position for bot %s: %s", bot.id, exc)
             return Decimal("0")
 
+    async def _hydrate_bot_avg_entry_price(
+        self, session: AsyncSession, bot: BotInstance
+    ) -> Decimal:
+        """Reconstruct real average entry price from persisted Fill rows (long or short)."""
+        rows = (
+            await session.execute(
+                select(Order.side, Fill.qty, Fill.price)
+                .join(Order, Fill.order_id == Order.id)
+                .where(Order.bot_id == bot.id)
+                .order_by(Fill.filled_at.asc(), Fill.id.asc())
+            )
+        ).all()
+        pos = Decimal("0")
+        avg = Decimal("0")
+        for side, raw_qty, raw_price in rows:
+            qty = Decimal(raw_qty)
+            price = Decimal(raw_price)
+            if side == "buy":
+                if pos < 0:
+                    cover = min(qty, -pos)
+                    pos += cover
+                    rem = qty - cover
+                    if pos == 0:
+                        avg = Decimal("0")
+                    if rem > 0:
+                        pos = rem
+                        avg = price
+                else:
+                    new_pos = pos + qty
+                    avg = ((pos * avg) + (qty * price)) / new_pos if new_pos > 0 else price
+                    pos = new_pos
+            else:
+                if pos > 0:
+                    close_q = min(qty, pos)
+                    pos -= close_q
+                    rem = qty - close_q
+                    if pos == 0:
+                        avg = Decimal("0")
+                    if rem > 0 and bot.market_type == "perp":
+                        pos = -rem
+                        avg = price
+                elif bot.market_type == "perp":
+                    abs_pos = -pos
+                    new_abs = abs_pos + qty
+                    avg = ((abs_pos * avg) + (qty * price)) / new_abs if abs_pos > 0 else price
+                    pos = -new_abs
+        return avg.quantize(Decimal("0.01")) if avg > 0 else Decimal("0")
+
+    def _effective_risk_pct(self, bot: BotInstance, key: str) -> Decimal:
+        risk = bot.risk_config_json or {}
+        if key in risk and risk[key] is not None and str(risk[key]) != "":
+            return Decimal(str(risk[key]))
+        defaults = STRATEGY_DEFAULT_RISK.get(bot.strategy_name, {})
+        return Decimal(str(defaults.get(key, Decimal("0"))))
+
     def _evaluate_tp_sl_guardrail(
         self,
         bot: BotInstance,
         *,
         mark_price: Decimal,
         position_qty: Decimal,
+        hydrated_entry: Decimal = Decimal("0"),
     ) -> TradeSignal | None:
-        if position_qty == 0 or mark_price <= 0:
+        if position_qty == 0 or mark_price <= 0 or bot.strategy_name == "ping_pong_demo":
             return None
 
         params = dict(bot.params_json or {})
         entry_price = Decimal(str(params.get("_runtime_entry_price", 0) or 0))
-        risk = bot.risk_config_json or {}
-        tp_pct = Decimal(str(risk.get("take_profit_pct", 0) or 0))
-        sl_pct = Decimal(str(risk.get("stop_loss_pct", 0) or 0))
-        trail_pct = Decimal(str(risk.get("trailing_stop_pct", 0) or 0))
+        tp_pct = self._effective_risk_pct(bot, "take_profit_pct")
+        sl_pct = self._effective_risk_pct(bot, "stop_loss_pct")
+        trail_pct = self._effective_risk_pct(bot, "trailing_stop_pct")
+        trail_arm_pct = self._effective_risk_pct(bot, "trailing_arm_pct")
 
         if position_qty > 0:
             peak_price = Decimal(str(params.get("_runtime_peak_price", 0) or 0))
             changed = False
             if entry_price <= 0:
-                entry_price = mark_price
-                peak_price = mark_price
+                entry_price = hydrated_entry if hydrated_entry > 0 else mark_price
+                peak_price = max(entry_price, mark_price)
                 params["_runtime_entry_price"] = str(entry_price)
                 params["_runtime_peak_price"] = str(peak_price)
                 changed = True
@@ -336,13 +409,19 @@ class ExecutionEngine:
                 if peak_price > 0
                 else Decimal("0")
             )
+            peak_gain_pct = ((peak_price - entry_price) / entry_price) * Decimal("100")
             if sl_pct > 0 and pnl_pct <= -sl_pct:
                 return TradeSignal(
                     side="sell",
                     qty=position_qty,
                     reason=f"sl_triggered({pnl_pct:.2f}%<=-{sl_pct}%)",
                 )
-            if trail_pct > 0 and peak_price > entry_price and drawdown_from_peak >= trail_pct:
+            if (
+                trail_pct > 0
+                and peak_price > entry_price
+                and peak_gain_pct >= trail_arm_pct
+                and drawdown_from_peak >= trail_pct
+            ):
                 return TradeSignal(
                     side="sell",
                     qty=position_qty,
@@ -360,8 +439,8 @@ class ExecutionEngine:
         trough_price = Decimal(str(params.get("_runtime_trough_price", 0) or 0))
         changed = False
         if entry_price <= 0:
-            entry_price = mark_price
-            trough_price = mark_price
+            entry_price = hydrated_entry if hydrated_entry > 0 else mark_price
+            trough_price = min(entry_price, mark_price)
             params["_runtime_entry_price"] = str(entry_price)
             params["_runtime_trough_price"] = str(trough_price)
             changed = True
@@ -378,6 +457,7 @@ class ExecutionEngine:
             if trough_price > 0
             else Decimal("0")
         )
+        trough_gain_pct = ((entry_price - trough_price) / entry_price) * Decimal("100")
         abs_qty = abs(position_qty)
         if sl_pct > 0 and pnl_pct <= -sl_pct:
             return TradeSignal(
@@ -385,7 +465,12 @@ class ExecutionEngine:
                 qty=abs_qty,
                 reason=f"sl_triggered({pnl_pct:.2f}%<=-{sl_pct}%)",
             )
-        if trail_pct > 0 and trough_price < entry_price and bounce_from_trough >= trail_pct:
+        if (
+            trail_pct > 0
+            and trough_price < entry_price
+            and trough_gain_pct >= trail_arm_pct
+            and bounce_from_trough >= trail_pct
+        ):
             return TradeSignal(
                 side="buy",
                 qty=abs_qty,
@@ -400,6 +485,22 @@ class ExecutionEngine:
         return None
 
     async def execute_bot_tick(
+        self,
+        session: AsyncSession,
+        *,
+        bot_id: uuid.UUID,
+        force_side: str | None = None,
+        force_qty: Decimal | None = None,
+    ) -> TickResult:
+        async with self._get_bot_lock(bot_id):
+            return await self._execute_bot_tick_unlocked(
+                session,
+                bot_id=bot_id,
+                force_side=force_side,
+                force_qty=force_qty,
+            )
+
+    async def _execute_bot_tick_unlocked(
         self,
         session: AsyncSession,
         *,
@@ -424,8 +525,36 @@ class ExecutionEngine:
         if adapter is None:
             return TickResult(bot.id, False, bot.state, adapter_err or "adapter_mismatch")
 
+        # Fail-closed market data protection for real CEX modes (testnet / live).
+        # Bypass ONLY for injected unit-test fake CEX clients outside production when
+        # market_data_source is explicitly configured as simulated/synthetic.
+        allow_sim_in_unit_test = (
+            self._settings.app_env != "production"
+            and self._market_hub._source_mode == "simulated"
+            and (
+                self._settings.app_env == "test"
+                or self._cex_adapter._client_factory is not None
+            )
+        )
+        if bot.mode in ("testnet", "live") and not allow_sim_in_unit_test:
+            live_ok, feed_reason = self._market_hub.is_symbol_live_and_fresh(
+                bot.symbol, max_age_seconds=90.0
+            )
+            if not live_ok:
+                return TickResult(
+                    bot.id, False, bot.state, f"fail_closed_market_data:{feed_reason}"
+                )
+
+        if bot.mode in ("testnet", "live") and bot.timeframe != "15m":
+            await self._market_hub.prefetch_timeframe(bot.symbol, bot.timeframe)
+
         mark_price = self._market_hub.get_price(bot.symbol)
-        history = self._market_hub.get_history(bot.symbol)
+        closed_candles = self._market_hub.get_closed_candles(bot.symbol, bot.timeframe)
+        history = (
+            [c.close for c in closed_candles]
+            if closed_candles
+            else self._market_hub.get_history(bot.symbol)
+        )
         position_qty = await self.get_bot_position_qty(bot, account, session=session)
 
         if force_side in ("buy", "sell"):
@@ -436,16 +565,60 @@ class ExecutionEngine:
                 reason="manual_trigger_tick",
             )
         else:
+            hydrated_entry = Decimal("0")
+            if position_qty != 0 and Decimal(
+                str((bot.params_json or {}).get("_runtime_entry_price", 0) or 0)
+            ) <= 0:
+                hydrated_entry = await self._hydrate_bot_avg_entry_price(session, bot)
+
             guard_signal = self._evaluate_tp_sl_guardrail(
-                bot, mark_price=mark_price, position_qty=position_qty
+                bot,
+                mark_price=mark_price,
+                position_qty=position_qty,
+                hydrated_entry=hydrated_entry,
             )
             if guard_signal is not None:
                 signal = guard_signal
             else:
                 eval_params = dict(bot.params_json or {})
                 eval_params["_market_type"] = bot.market_type
-                if position_qty == 0 and not eval_params.get("_runtime_grid_anchor"):
+                eval_params["_runtime_funding_rate_8h"] = str(
+                    self._market_hub.get_funding_rate(bot.symbol)
+                )
+                latest_bar_time = closed_candles[-1].time if closed_candles else 0
+                last_eval_bar = int(eval_params.get("_runtime_last_bar_time", 0) or 0)
+                is_new_bar = latest_bar_time > 0 and latest_bar_time != last_eval_bar
+
+                # Decrement SL cooldown once per new closed bar
+                cooldown_bars = int(eval_params.get("_runtime_sl_cooldown_bars", 0) or 0)
+                if is_new_bar and cooldown_bars > 0:
+                    cooldown_bars = max(0, cooldown_bars - 1)
+                    eval_params["_runtime_sl_cooldown_bars"] = cooldown_bars
+                    bot.params_json = eval_params
+
+                # Live/testnet bots evaluate strategy signals strictly on CLOSED bar rollover
+                if (
+                    bot.mode in ("testnet", "live")
+                    and not allow_sim_in_unit_test
+                    and bot.strategy_name != "ping_pong_demo"
+                    and latest_bar_time > 0
+                    and not is_new_bar
+                ):
+                    await session.commit()
+                    return TickResult(bot.id, False, bot.state, "waiting_next_closed_candle")
+
+                if latest_bar_time > 0:
+                    eval_params["_runtime_last_bar_time"] = latest_bar_time
+                    bot.params_json = eval_params
+
+                if position_qty == 0 and cooldown_bars > 0:
+                    await session.commit()
+                    return TickResult(bot.id, False, bot.state, "cooldown_after_sl")
+
+                if not eval_params.get("_runtime_grid_anchor"):
                     eval_params["_runtime_grid_anchor"] = str(mark_price)
+                    bot.params_json = eval_params
+
                 order_pct = Decimal(str(eval_params.get("order_pct_equity", 0) or 0))
                 if order_pct > 0 and mark_price > 0:
                     risk_cfg = bot.risk_config_json or {}
@@ -471,6 +644,7 @@ class ExecutionEngine:
                     price_history=history,
                     current_position_qty=position_qty,
                     params=eval_params,
+                    candles=closed_candles or None,
                 )
 
         if signal.side is None:
@@ -501,7 +675,22 @@ class ExecutionEngine:
         latest_regime = await session.scalar(
             select(AiRegimeSnapshot).order_by(AiRegimeSnapshot.id.desc()).limit(1)
         )
-        ai_risk_mode = latest_regime.risk_mode if latest_regime is not None else "NORMAL"
+        max_regime_age = max(int(self._settings.ai_regime_interval_seconds * 3), 3600)
+        if latest_regime is None:
+            ai_risk_mode = "NORMAL"
+        else:
+            created = latest_regime.created_at
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=UTC)
+            age_s = (datetime.now(UTC) - created).total_seconds()
+            ai_risk_mode = "DEFENSIVE" if age_s > max_regime_age else latest_regime.risk_mode
+
+        acct_risk = await compute_account_risk_stats(
+            session,
+            user_id=user.id,
+            mode=bot.mode,
+            market_hub=self._market_hub,
+        )
 
         risk_decision = self._risk.evaluate(
             bot_state=bot.state,
@@ -513,6 +702,10 @@ class ExecutionEngine:
             risk_config=bot.risk_config_json,
             credits_below_threshold=low_credits,
             ai_risk_mode=ai_risk_mode,
+            daily_loss_usd=acct_risk["daily_loss_usd"],
+            account_drawdown_pct=acct_risk["account_drawdown_pct"],
+            account_gross_exposure_usd=acct_risk["account_gross_exposure_usd"],
+            consecutive_losses=acct_risk["consecutive_losses"],
         )
         if not risk_decision.allowed:
             await session.commit()
@@ -601,6 +794,30 @@ class ExecutionEngine:
                 mark_price=mark_price,
             )
         except CexAdapterError as err:
+            if err.code == "exchange_order_timeout":
+                # Exchange MAY have accepted the order: keep fee hold frozen & reconcile via CID!
+                order.status = "pending_reconcile"
+                await record_audit_log(
+                    session,
+                    user_id=user.id,
+                    action="cex_order_timeout_pending_reconcile",
+                    resource=f"order:{order.id}",
+                    metadata={
+                        "client_order_id": client_order_id,
+                        "message": err.message,
+                    },
+                )
+                await session.commit()
+                return TickResult(
+                    bot.id,
+                    False,
+                    bot.state,
+                    "exchange_order_timeout:pending_reconcile",
+                    order_id=order.id,
+                    client_order_id=client_order_id,
+                    broker_id_used=broker_id,
+                )
+
             order.status = "rejected"
             await release_remaining_hold(
                 session,
@@ -641,18 +858,22 @@ class ExecutionEngine:
             broker_id=broker_id,
         )
 
-        # 5. Update runtime entry, peak, trough & grid anchor tracking for Long & Short TP/SL
+        # 5. Update runtime entry, peak, trough, cooldown & grid anchor tracking
         if result.filled_qty > 0:
             fill_px = result.avg_fill_price if result.avg_fill_price > 0 else mark_price
             updated_params = dict(bot.params_json or {})
             prev_entry = Decimal(str(updated_params.get("_runtime_entry_price", 0) or 0))
             prev_peak = Decimal(str(updated_params.get("_runtime_peak_price", 0) or 0))
             prev_trough = Decimal(str(updated_params.get("_runtime_trough_price", 0) or 0))
+            sl_hit = signal.reason.startswith(("sl_triggered", "trailing_stop"))
             if signal.side == "buy":
                 if position_qty < 0:
                     if result.filled_qty >= abs(position_qty):
                         updated_params["_runtime_entry_price"] = "0"
                         updated_params["_runtime_trough_price"] = "0"
+                        updated_params["_runtime_grid_anchor"] = str(fill_px)
+                        if sl_hit:
+                            updated_params["_runtime_sl_cooldown_bars"] = 6
                 else:
                     new_qty = position_qty + result.filled_qty
                     if position_qty > 0 and prev_entry > 0:
@@ -671,6 +892,9 @@ class ExecutionEngine:
                     if result.filled_qty >= position_qty:
                         updated_params["_runtime_entry_price"] = "0"
                         updated_params["_runtime_peak_price"] = "0"
+                        updated_params["_runtime_grid_anchor"] = str(fill_px)
+                        if sl_hit:
+                            updated_params["_runtime_sl_cooldown_bars"] = 6
                 elif bot.market_type == "perp":
                     abs_pos = abs(position_qty)
                     new_abs = abs_pos + result.filled_qty
@@ -701,21 +925,36 @@ class ExecutionEngine:
             platform_fee_captured=order.platform_fee_captured,
         )
 
-    async def kill_bot(
+    async def cancel_bot_orders(
         self,
         session: AsyncSession,
         *,
         user: User,
         bot_id: uuid.UUID,
         ip_addr: str | None = None,
-    ) -> BotInstance | None:
+        fallback_symbol_cancel: bool = False,
+    ) -> tuple[BotInstance | None, int]:
+        """Cancel ONLY this bot's open orders (avoids wiping sibling bots on the same symbol)."""
         bot = await session.scalar(
             select(BotInstance).where(BotInstance.id == bot_id, BotInstance.user_id == user.id)
         )
         if bot is None:
-            return None
+            return None, 0
         account = await session.scalar(
             select(ExchangeAccount).where(ExchangeAccount.id == bot.exchange_account_id)
+        )
+        canceled = 0
+        open_orders = list(
+            (
+                await session.execute(
+                    select(Order).where(
+                        Order.bot_id == bot.id,
+                        Order.status.in_(["new", "open", "partial"]),
+                    )
+                )
+            )
+            .scalars()
+            .all()
         )
         if account is not None:
             adapter, _ = self._resolve_adapter(bot, account)
@@ -726,18 +965,139 @@ class ExecutionEngine:
                     else None
                 )
                 try:
-                    await adapter.cancel_all_orders(
-                        bot.exchange_account_id,
-                        bot.symbol,
-                        exchange=account.exchange,
-                        is_testnet=account.is_testnet,
-                        market_type=bot.market_type,
-                        creds=creds,
-                    )
+                    if open_orders and bot.mode != "paper" and hasattr(
+                        adapter, "cancel_order_by_id"
+                    ):
+                        for ord_row in open_orders:
+                            if not ord_row.exchange_order_id:
+                                continue
+                            try:
+                                ok = await adapter.cancel_order_by_id(
+                                    exchange=account.exchange,
+                                    exchange_order_id=ord_row.exchange_order_id,
+                                    symbol=bot.symbol,
+                                    is_testnet=account.is_testnet,
+                                    market_type=bot.market_type,
+                                    creds=creds,
+                                )
+                                if ok:
+                                    ord_row.status = "canceled"
+                                    canceled += 1
+                            except Exception as exc:
+                                logger.warning(
+                                    "Cancel order %s failed: %s", ord_row.id, exc
+                                )
+                    elif fallback_symbol_cancel:
+                        canceled = await adapter.cancel_all_orders(
+                            bot.exchange_account_id,
+                            bot.symbol,
+                            exchange=account.exchange,
+                            is_testnet=account.is_testnet,
+                            market_type=bot.market_type,
+                            creds=creds,
+                        )
                 except Exception as exc:
-                    logger.warning("Cancel open orders failed during kill_bot %s: %s", bot.id, exc)
+                    logger.warning("Cancel open orders failed for bot %s: %s", bot.id, exc)
                 finally:
                     del creds
+
+        await record_audit_log(
+            session,
+            user_id=user.id,
+            action="cancel_bot_orders",
+            resource=f"bot:{bot.id}",
+            ip_addr=ip_addr,
+            metadata={"canceled_count": canceled},
+        )
+        await session.commit()
+        return bot, canceled
+
+    async def stop_bot(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        bot_id: uuid.UUID,
+        ip_addr: str | None = None,
+    ) -> BotInstance | None:
+        bot, _canceled = await self.cancel_bot_orders(
+            session, user=user, bot_id=bot_id, ip_addr=ip_addr, fallback_symbol_cancel=False
+        )
+        if bot is None:
+            return None
+        bot.state = "stopped"
+        await record_audit_log(
+            session,
+            user_id=user.id,
+            action="stop_bot",
+            resource=f"bot:{bot.id}",
+            ip_addr=ip_addr,
+        )
+        await session.commit()
+        await session.refresh(bot)
+        return bot
+
+    async def flatten_bot(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        bot_id: uuid.UUID,
+        ip_addr: str | None = None,
+    ) -> tuple[BotInstance | None, TickResult | None]:
+        """Cancel bot orders, flatten its tracked open position via reduce-only, then stop."""
+        bot, _canceled = await self.cancel_bot_orders(
+            session, user=user, bot_id=bot_id, ip_addr=ip_addr, fallback_symbol_cancel=False
+        )
+        if bot is None:
+            return None, None
+        account = await session.scalar(
+            select(ExchangeAccount).where(ExchangeAccount.id == bot.exchange_account_id)
+        )
+        pos = (
+            await self.get_bot_position_qty(bot, account, session=session)
+            if account is not None
+            else Decimal("0")
+        )
+        tick_res: TickResult | None = None
+        if pos != 0:
+            bot.state = "reduce_only"
+            await session.flush()
+            close_side = "sell" if pos > 0 else "buy"
+            tick_res = await self.execute_bot_tick(
+                session, bot_id=bot.id, force_side=close_side, force_qty=abs(pos)
+            )
+        bot = await session.scalar(select(BotInstance).where(BotInstance.id == bot_id))
+        if bot is not None:
+            bot.state = "stopped"
+            await record_audit_log(
+                session,
+                user_id=user.id,
+                action="emergency_flatten",
+                resource=f"bot:{bot.id}",
+                ip_addr=ip_addr,
+                metadata={
+                    "flattened_qty": str(abs(pos)),
+                    "executed": bool(tick_res and tick_res.executed),
+                },
+            )
+            await session.commit()
+            await session.refresh(bot)
+        return bot, tick_res
+
+    async def kill_bot(
+        self,
+        session: AsyncSession,
+        *,
+        user: User,
+        bot_id: uuid.UUID,
+        ip_addr: str | None = None,
+    ) -> BotInstance | None:
+        bot, _canceled = await self.cancel_bot_orders(
+            session, user=user, bot_id=bot_id, ip_addr=ip_addr, fallback_symbol_cancel=True
+        )
+        if bot is None:
+            return None
         bot.state = "circuit_broken"
         await record_audit_log(
             session,

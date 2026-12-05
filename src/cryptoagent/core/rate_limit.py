@@ -96,11 +96,18 @@ class RateLimiter:
             )
         bucket.append(now)
 
-    async def acquire_leader_lock(self, lock_name: str, token: str, ttl_seconds: int = 30) -> bool:
+    async def acquire_leader_lock(
+        self,
+        lock_name: str,
+        token: str,
+        ttl_seconds: int = 30,
+        *,
+        fail_closed: bool = False,
+    ) -> bool:
         """Distributed leader lock via Redis so multi-worker deployments never double-run jobs."""
         client = await self._get_redis()
         if client is None:
-            return True
+            return not fail_closed
         try:
             rkey = f"ca:lock:{lock_name}"
             acquired = await client.set(rkey, token, nx=True, ex=ttl_seconds)
@@ -113,7 +120,7 @@ class RateLimiter:
             return False
         except Exception:
             self._redis_disabled_until = time.monotonic() + 30.0
-            return True
+            return not fail_closed
 
     async def close(self) -> None:
         if self._redis is not None:

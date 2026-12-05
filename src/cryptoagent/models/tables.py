@@ -212,6 +212,7 @@ class BotInstance(Base):
     strategy_name: Mapped[str] = mapped_column(String(64), nullable=False)
     symbol: Mapped[str] = mapped_column(String(32), nullable=False)
     market_type: Mapped[str] = mapped_column(String(16), nullable=False, default="spot")
+    timeframe: Mapped[str] = mapped_column(String(16), nullable=False, default="15m")
     mode: Mapped[str] = mapped_column(String(16), nullable=False, default="paper")
     params_json: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False, default=dict)
     risk_config_json: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False, default=dict)
@@ -362,6 +363,9 @@ class BacktestRun(Base):
         JSONType, nullable=False, default=dict
     )
     equity_curve_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONType, nullable=False, default=list
+    )
+    trades_json: Mapped[list[dict[str, Any]]] = mapped_column(
         JSONType, nullable=False, default=list
     )
     created_at: Mapped[datetime] = mapped_column(

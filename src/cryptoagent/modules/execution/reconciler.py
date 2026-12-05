@@ -5,9 +5,10 @@ from __future__ import annotations
 import logging
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from decimal import Decimal
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from cryptoagent.core.crypto_vault import EnvelopeVault
@@ -26,6 +27,7 @@ from cryptoagent.modules.iam.service import record_audit_log
 
 logger = logging.getLogger(__name__)
 _TERMINAL_ORDER_STATUSES = {"filled", "canceled", "rejected"}
+_PENDING_RECONCILE_GRACE_SECONDS = 60
 
 
 @dataclass(frozen=True)
@@ -169,8 +171,13 @@ class OrderReconciler:
             .join(ExchangeAccount, Order.exchange_account_id == ExchangeAccount.id)
             .join(User, Order.user_id == User.id)
             .where(
-                Order.status.in_(["new", "open", "partial"]),
-                Order.exchange_order_id.is_not(None),
+                or_(
+                    and_(
+                        Order.status.in_(["new", "open", "partial"]),
+                        Order.exchange_order_id.is_not(None),
+                    ),
+                    Order.status == "pending_reconcile",
+                ),
                 BotInstance.mode.in_(["testnet", "live"]),
             )
         )
@@ -189,16 +196,58 @@ class OrderReconciler:
             prev_filled = order.filled_qty
             try:
                 creds = decrypt_account_credentials(account, self._vault)
-                update = await self._cex_adapter.fetch_order_update(
-                    exchange=account.exchange,
-                    exchange_order_id=order.exchange_order_id or "",
-                    symbol=order.symbol,
-                    is_testnet=account.is_testnet,
-                    market_type=bot.market_type,
-                    creds=creds,
-                )
+                if order.exchange_order_id:
+                    update = await self._cex_adapter.fetch_order_update(
+                        exchange=account.exchange,
+                        exchange_order_id=order.exchange_order_id,
+                        symbol=order.symbol,
+                        is_testnet=account.is_testnet,
+                        market_type=bot.market_type,
+                        creds=creds,
+                    )
+                else:
+                    # Timeout recovery: resolve UNKNOWN order state via our clientOrderId
+                    update = await self._cex_adapter.fetch_order_by_client_id(
+                        exchange=account.exchange,
+                        client_order_id=order.client_order_id,
+                        symbol=order.symbol,
+                        is_testnet=account.is_testnet,
+                        market_type=bot.market_type,
+                        creds=creds,
+                    )
                 del creds
                 if update is None:
+                    if order.status == "pending_reconcile":
+                        created = order.created_at
+                        if created.tzinfo is None:
+                            created = created.replace(tzinfo=UTC)
+                        age = (datetime.now(UTC) - created).total_seconds()
+                        if age >= _PENDING_RECONCILE_GRACE_SECONDS:
+                            order.status = "canceled"
+                            unused = order.platform_fee_held - order.platform_fee_captured
+                            if unused > 0:
+                                await release_remaining_hold(
+                                    session,
+                                    user_id=user.id,
+                                    order_id=order.id,
+                                    client_order_id=order.client_order_id,
+                                    amount=unused,
+                                    broker_id_used=(broker_ids or {}).get(
+                                        account.exchange.lower()
+                                    ),
+                                )
+                            await record_audit_log(
+                                session,
+                                user_id=user.id,
+                                action="reconcile_order",
+                                resource=f"order:{order.id}",
+                                metadata={
+                                    "prev_status": prev_status,
+                                    "new_status": "canceled",
+                                    "reason": "not_found_on_exchange_after_timeout",
+                                },
+                            )
+                            updated += 1
                     continue
 
                 broker_id = (broker_ids or {}).get(account.exchange.lower())

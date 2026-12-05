@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import time
 import uuid
+from decimal import Decimal
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import func, select
@@ -19,9 +22,11 @@ from cryptoagent.api.v1.schemas import (
     AuditLogResponse,
     BotPositionResponse,
     BotResponse,
+    CancelOrdersResponse,
     CandleResponse,
     CreateBotRequest,
     FillResponse,
+    FlattenBotResponse,
     KillAllResponse,
     OrderResponse,
     ReconcileResponse,
@@ -31,11 +36,17 @@ from cryptoagent.api.v1.schemas import (
     TriggerTickRequest,
 )
 from cryptoagent.models.tables import AuditLog, BotInstance, ExchangeAccount, Fill, Order, User
+from cryptoagent.modules.backtest.engine import BacktestConfig, run_backtest_with_oos
 from cryptoagent.modules.billing.service import get_fee_policy
 from cryptoagent.modules.iam.service import record_audit_log
-from cryptoagent.modules.strategy.base import STRATEGY_REGISTRY
+from cryptoagent.modules.strategy.base import (
+    BACKTEST_ONLY_STRATEGIES,
+    STRATEGY_DEFAULT_RISK,
+    STRATEGY_REGISTRY,
+)
 
 router = APIRouter(tags=["bots-and-market"])
+_CATALOG_CACHE: dict[str, tuple[float, list[StrategyCatalogItem]]] = {}
 
 
 @router.get("/market/tickers", response_model=list[TickerResponse])
@@ -74,76 +85,171 @@ async def get_candles(
     ]
 
 
+def _downsample_curve(curve: list[dict[str, Any]], points: int = 12) -> list[float]:
+    if not curve:
+        return [100.0, 100.0]
+    vals = [float(p.get("equity", 10000.0)) for p in curve]
+    base = vals[0] if vals[0] > 0 else 10000.0
+    norm = [round(v / base * 100.0, 2) for v in vals]
+    if len(norm) <= points:
+        return norm
+    step = (len(norm) - 1) / float(points - 1)
+    return [norm[min(len(norm) - 1, int(round(i * step)))] for i in range(points)]
+
+
 @router.get("/strategies", response_model=list[StrategyCatalogItem])
-async def list_strategies() -> list[StrategyCatalogItem]:
-    return [
-        StrategyCatalogItem(
-            name="simple_momentum",
-            title="BTC Dual-Mode Momentum Alpha",
-            category="Trend",
-            description=(
-                "V3 EMA12/34/72 + 20-bar breakout core: longs bull breakouts, shorts bear "
-                "breakdowns on Perp, and protects Spot capital in cash during downtrends."
+async def list_strategies(
+    container: AppContainer = Depends(get_container),
+) -> list[StrategyCatalogItem]:
+    hub = container.market_hub
+    src_tag = (
+        "live_benchmark" if hub.active_source.startswith("live_") else "simulated_benchmark"
+    )
+    cache_key = f"{src_tag}:{hub.active_source}"
+    now_mono = time.monotonic()
+    cached = _CATALOG_CACHE.get(cache_key)
+    if cached is not None and (now_mono - cached[0]) < 300.0:
+        return cached[1]
+
+    specs: list[dict[str, Any]] = [
+        {
+            "name": "funding_carry",
+            "title": "Delta-Neutral Funding Carry",
+            "category": "Arbitrage",
+            "description": (
+                "1:1 Spot Long + Perp Short delta-neutral carry: harvests 8h perp funding "
+                "with near-zero directional beta and auto-exits sustained negative funding."
             ),
-            apr_30d="+42.8%",
-            max_drawdown="-4.1%",
-            sharpe_ratio="2.4",
-            default_symbol="BTC/USDT",
-            default_params={"order_pct_equity": "20", "order_qty": "0.005"},
-            sparkline=[100, 102, 101.5, 105, 108, 107, 112, 116, 115, 121, 126, 132],
-        ),
-        StrategyCatalogItem(
-            name="rsi_mean_reversion",
-            title="Regime-Filtered RSI + BB Alpha",
-            category="Trend",
-            description=(
-                "V3 Wilder RSI + Bollinger Z-Score core: buys confirmed oversold hooks and "
-                "shorts bear rallies on Perp with hard TP/SL/trailing guardrails."
+            "default_symbol": "BTC/USDT",
+            "default_timeframe": "1h",
+            "default_market_type": "perp",
+            "leverage": 2,
+            "default_params": {
+                "order_pct_equity": "80",
+                "min_annualized_funding_pct": "8.0",
+                "exit_funding_8h_bps": "-0.5",
+            },
+        },
+        {
+            "name": "simple_momentum",
+            "title": "BTC Multi-TF Momentum V4",
+            "category": "Trend",
+            "description": (
+                "V4 higher-TF aligned EMA12/34/72 + ADX + 20-bar breakout core: longs bull "
+                "breakouts, shorts bear breakdowns on Perp, protects Spot in cash."
             ),
-            apr_30d="+36.5%",
-            max_drawdown="-3.4%",
-            sharpe_ratio="2.2",
-            default_symbol="SOL/USDT",
-            default_params={"order_pct_equity": "20", "rsi_period": 14, "order_qty": "1.5"},
-            sparkline=[100, 99, 102, 104, 103, 107, 110, 109, 114, 117, 120, 124],
-        ),
-        StrategyCatalogItem(
-            name="grid_neutral",
-            title="Adaptive Two-Way Range Grid",
-            category="Grid",
-            description=(
-                "V3 fixed-anchor 1.5% spacing grid: harvests sideways oscillation, pauses long "
-                "exposure in bear regimes, and flips to short-grid mode on Perp."
+            "default_symbol": "BTC/USDT",
+            "default_timeframe": "1h",
+            "default_market_type": "perp",
+            "leverage": 2,
+            "default_params": {"order_pct_equity": "20", "order_qty": "0.005"},
+        },
+        {
+            "name": "rsi_mean_reversion",
+            "title": "ADX-Gated RSI + BB Reversion",
+            "category": "Trend",
+            "description": (
+                "V4 Wilder RSI + Bollinger Z-Score with ADX range filter: avoids falling "
+                "knives in strong crashes and captures range reversals cleanly."
             ),
-            apr_30d="+31.2%",
-            max_drawdown="-2.6%",
-            sharpe_ratio="2.6",
-            default_symbol="ETH/USDT",
-            default_params={"order_pct_equity": "15", "order_qty": "0.08", "step_pct": "0.015"},
-            sparkline=[100, 101.5, 100.8, 103, 102.4, 105.2, 104.9, 108, 109.5, 112, 114, 117],
-        ),
-        StrategyCatalogItem(
-            name="dca_smart",
-            title="Trend-Gated Smart DCA",
-            category="DCA",
-            description=(
-                "V3 trend-gated accumulator: scales up to 3 layers on pullbacks in bull regimes "
-                "(or bounces in Perp bear regimes) with strict 3% SL protection."
+            "default_symbol": "SOL/USDT",
+            "default_timeframe": "1h",
+            "default_market_type": "perp",
+            "leverage": 2,
+            "default_params": {"order_pct_equity": "20", "rsi_period": 14, "order_qty": "1.5"},
+        },
+        {
+            "name": "grid_neutral",
+            "title": "ATR-Adaptive Fixed-Anchor Grid",
+            "category": "Grid",
+            "description": (
+                "V4 fixed-anchor ATR-adaptive grid: harvests sideways oscillation without "
+                "anchor drift, pauses long exposure in bear trends, and shorts on Perp."
             ),
-            apr_30d="+38.9%",
-            max_drawdown="-5.2%",
-            sharpe_ratio="2.0",
-            default_symbol="BNB/USDT",
-            default_params={
+            "default_symbol": "ETH/USDT",
+            "default_timeframe": "15m",
+            "default_market_type": "perp",
+            "leverage": 2,
+            "default_params": {
+                "order_pct_equity": "15",
+                "order_qty": "0.08",
+                "step_pct": "0.015",
+            },
+        },
+        {
+            "name": "dca_smart",
+            "title": "ATR-Scaled Risk-Budget DCA",
+            "category": "DCA",
+            "description": (
+                "V4 ATR-adaptive layered accumulator with strict trend-invalidation exit "
+                "and hard 3% stop-loss risk budget."
+            ),
+            "default_symbol": "BNB/USDT",
+            "default_timeframe": "1h",
+            "default_market_type": "perp",
+            "leverage": 2,
+            "default_params": {
                 "order_pct_equity": "20",
                 "order_qty": "0.3",
                 "step_drop_pct": "1.6",
                 "take_profit_pct": "2.8",
                 "max_layers": 3,
             },
-            sparkline=[100, 98, 96.5, 99, 102, 101, 105, 108, 106.5, 111, 116, 122],
-        ),
+        },
     ]
+
+    items: list[StrategyCatalogItem] = []
+    for sp in specs:
+        sym = sp["default_symbol"]
+        candles = hub.get_candles(sym, 240)
+        funding_rates = hub._simulated_funding(sym, 7) if sp["name"] == "funding_carry" else None
+        try:
+            out = run_backtest_with_oos(
+                candles,
+                BacktestConfig(
+                    strategy_name=sp["name"],
+                    symbol=sym,
+                    market_type=sp["default_market_type"],
+                    timeframe="15m",
+                    initial_capital=Decimal("10000"),
+                    params=dict(sp["default_params"]),
+                    leverage=sp["leverage"],
+                    lookback_days=3,
+                    funding_rates=funding_rates,
+                ),
+            )
+            ret = float(out.metrics.get("total_return_pct", 0.0))
+            dd = float(out.metrics.get("max_drawdown_pct", 0.0))
+            sh = float(out.metrics.get("sharpe_ratio", 0.0))
+            spark = _downsample_curve(out.equity_curve, 12)
+        except Exception:
+            ret, dd, sh, spark = 0.0, 0.0, 0.0, [100.0, 100.0]
+
+        def_risk = {
+            k: str(v) for k, v in STRATEGY_DEFAULT_RISK.get(sp["name"], {}).items()
+        }
+        items.append(
+            StrategyCatalogItem(
+                name=sp["name"],
+                title=sp["title"],
+                category=sp["category"],
+                description=sp["description"],
+                apr_30d=f"{ret:+.2f}% (sim)" if src_tag != "live_benchmark" else f"{ret:+.2f}%",
+                max_drawdown=f"-{dd:.2f}%",
+                sharpe_ratio=f"{sh:.2f}",
+                default_symbol=sym,
+                default_params=sp["default_params"],
+                sparkline=spark,
+                benchmark_source=src_tag,
+                default_timeframe=sp["default_timeframe"],
+                default_market_type=sp["default_market_type"],
+                default_risk=def_risk,
+                backtest_only=sp["name"] in BACKTEST_ONLY_STRATEGIES,
+            )
+        )
+
+    _CATALOG_CACHE[cache_key] = (now_mono, items)
+    return items
 
 
 @router.post("/bots/kill-all", response_model=KillAllResponse)
@@ -317,15 +423,33 @@ async def create_bot(
             },
         )
 
+    if body.mode in ("testnet", "live") and body.strategy_name in BACKTEST_ONLY_STRATEGIES:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "strategy_backtest_only",
+                "message": (
+                    f"Strategy '{body.strategy_name}' requires synchronized Spot+Perp dual-leg "
+                    "execution; use Backtest Lab or Paper mode."
+                ),
+            },
+        )
+
+    merged_risk = dict(body.risk_config_json or {})
+    for k, v in STRATEGY_DEFAULT_RISK.get(body.strategy_name, {}).items():
+        if k not in merged_risk or merged_risk[k] in (None, ""):
+            merged_risk[k] = str(v)
+
     bot = BotInstance(
         user_id=user.id,
         exchange_account_id=account.id,
         strategy_name=body.strategy_name,
         symbol=body.symbol.upper(),
         market_type=body.market_type,
+        timeframe=body.timeframe,
         mode=body.mode,
         params_json=body.params_json,
-        risk_config_json=body.risk_config_json,
+        risk_config_json=merged_risk,
         state="stopped",
     )
     db.add(bot)
@@ -411,25 +535,57 @@ async def stop_bot(
     request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    container: AppContainer = Depends(get_container),
 ) -> BotResponse:
-    bot = await db.scalar(
-        select(BotInstance).where(BotInstance.id == bot_id, BotInstance.user_id == user.id)
+    bot = await container.execution_engine.stop_bot(
+        db, user=user, bot_id=bot_id, ip_addr=get_client_ip(request)
     )
     if bot is None:
         raise HTTPException(
             status_code=404, detail={"code": "bot_not_found", "message": "Not found"}
         )
-    bot.state = "stopped"
-    await record_audit_log(
-        db,
-        user_id=user.id,
-        action="stop_bot",
-        resource=f"bot:{bot.id}",
-        ip_addr=get_client_ip(request),
-    )
-    await db.commit()
-    await db.refresh(bot)
     return BotResponse.model_validate(bot)
+
+
+@router.post("/bots/{bot_id}/cancel-orders", response_model=CancelOrdersResponse)
+async def cancel_bot_orders_endpoint(
+    bot_id: uuid.UUID,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    container: AppContainer = Depends(get_container),
+) -> CancelOrdersResponse:
+    bot, count = await container.execution_engine.cancel_bot_orders(
+        db, user=user, bot_id=bot_id, ip_addr=get_client_ip(request)
+    )
+    if bot is None:
+        raise HTTPException(
+            status_code=404, detail={"code": "bot_not_found", "message": "Not found"}
+        )
+    return CancelOrdersResponse(bot_id=bot.id, canceled_count=count)
+
+
+@router.post("/bots/{bot_id}/flatten", response_model=FlattenBotResponse)
+async def flatten_bot_endpoint(
+    bot_id: uuid.UUID,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    container: AppContainer = Depends(get_container),
+) -> FlattenBotResponse:
+    bot, tick_res = await container.execution_engine.flatten_bot(
+        db, user=user, bot_id=bot_id, ip_addr=get_client_ip(request)
+    )
+    if bot is None:
+        raise HTTPException(
+            status_code=404, detail={"code": "bot_not_found", "message": "Not found"}
+        )
+    return FlattenBotResponse(
+        bot=BotResponse.model_validate(bot),
+        flattened=bool(tick_res and tick_res.executed),
+        reason=tick_res.reason if tick_res else "already_flat",
+        order_id=tick_res.order_id if tick_res else None,
+    )
 
 
 @router.post("/bots/{bot_id}/kill", response_model=BotResponse)

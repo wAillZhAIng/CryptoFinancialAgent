@@ -356,11 +356,151 @@ class CcxtCexAdapter(BaseExchangeAdapter):
             return await self._normalize_order_with_fills(client, exec_symbol, raw, mark_price)
         except CexAdapterError:
             raise
+        except (
+            ccxt_async.RequestTimeout,
+            ccxt_async.NetworkError,
+            TimeoutError,
+            ConnectionError,
+        ) as exc:
+            # The exchange MAY have accepted the order: status is UNKNOWN, not rejected.
+            logger.error("CEX place_order timeout on %s (%s): %s", ex, req.symbol, exc)
+            raise CexAdapterError(
+                "exchange_order_timeout",
+                f"{ex.upper()} order timed out (status unknown): {exc}",
+                504,
+            ) from exc
         except Exception as exc:
             logger.error("CEX place_order error on %s (%s): %s", ex, req.symbol, exc)
             raise CexAdapterError(
                 "exchange_order_failed", f"{ex.upper()} create_order failed: {exc}", 502
             ) from exc
+        finally:
+            await client.close()
+
+    async def _exec_symbol(self, client: Any, symbol: str, market_type: str) -> str:
+        """Resolve unified perp symbol (BTC/USDT -> BTC/USDT:USDT) when markets are loadable."""
+        if market_type != "perp" or not hasattr(client, "load_markets"):
+            return symbol
+        try:
+            markets = await client.load_markets()
+        except Exception:
+            return symbol
+        if f"{symbol}:USDT" in (markets or {}):
+            return f"{symbol}:USDT"
+        return symbol
+
+    async def fetch_order_by_client_id(
+        self,
+        *,
+        exchange: str,
+        client_order_id: str,
+        symbol: str,
+        is_testnet: bool,
+        market_type: str = "spot",
+        creds: PlainCredentials | None = None,
+    ) -> OrderResult | None:
+        """Look up an order by OUR clientOrderId (timeout recovery). None = not on exchange."""
+        if creds is None:
+            return None
+        ex = exchange.strip().lower()
+        client = self._build_client(
+            exchange=ex, creds=creds, is_testnet=is_testnet, market_type=market_type
+        )
+        try:
+            exec_symbol = await self._exec_symbol(client, symbol, market_type)
+            id_key = {"binance": "origClientOrderId", "okx": "clOrdId", "bybit": "orderLinkId"}[
+                ex
+            ]
+            raw: dict[str, Any] | None = None
+            try:
+                raw = await client.fetch_order(
+                    None, exec_symbol, {id_key: client_order_id, "clientOrderId": client_order_id}
+                )
+            except ccxt_async.OrderNotFound:
+                return None
+            except (ccxt_async.RequestTimeout, ccxt_async.NetworkError):
+                raise
+            except Exception:
+                # Fallback: scan recent open + closed orders for the clientOrderId
+                scanned: list[dict[str, Any]] = []
+                for method in ("fetch_open_orders", "fetch_closed_orders"):
+                    if hasattr(client, method):
+                        try:
+                            scanned.extend(await getattr(client, method)(exec_symbol))
+                        except Exception:
+                            continue
+                for cand in scanned:
+                    cid = cand.get("clientOrderId") or (cand.get("info") or {}).get(
+                        "clientOrderId"
+                    )
+                    if cid == client_order_id:
+                        raw = cand
+                        break
+            if not raw:
+                return None
+            return await self._normalize_order_with_fills(client, exec_symbol, raw)
+        finally:
+            await client.close()
+
+    async def cancel_order_by_id(
+        self,
+        *,
+        exchange: str,
+        exchange_order_id: str,
+        symbol: str,
+        is_testnet: bool,
+        market_type: str = "spot",
+        creds: PlainCredentials | None = None,
+    ) -> bool:
+        """Cancel ONE order so one bot never wipes sibling bots' orders on the same symbol."""
+        if creds is None:
+            return False
+        client = self._build_client(
+            exchange=exchange, creds=creds, is_testnet=is_testnet, market_type=market_type
+        )
+        try:
+            exec_symbol = await self._exec_symbol(client, symbol, market_type)
+            await client.cancel_order(exchange_order_id, exec_symbol)
+            return True
+        except ccxt_async.OrderNotFound:
+            return False
+        finally:
+            await client.close()
+
+    async def place_stop_loss_order(
+        self,
+        *,
+        exchange: str,
+        symbol: str,
+        position_side: str,
+        qty: Decimal,
+        stop_price: Decimal,
+        client_order_id: str,
+        is_testnet: bool,
+        market_type: str = "perp",
+        creds: PlainCredentials | None = None,
+    ) -> str | None:
+        """Optional server-side reduce-only stop-market protection (perp only)."""
+        if creds is None or market_type != "perp":
+            return None
+        client = self._build_client(
+            exchange=exchange, creds=creds, is_testnet=is_testnet, market_type=market_type
+        )
+        try:
+            exec_symbol = await self._exec_symbol(client, symbol, market_type)
+            close_side = "sell" if position_side == "long" else "buy"
+            params: dict[str, Any] = {
+                "stopPrice": float(stop_price),
+                "reduceOnly": True,
+                "newClientOrderId": client_order_id,
+            }
+            raw = await client.create_order(
+                exec_symbol, "STOP_MARKET", close_side, float(qty), None, params
+            )
+            return str(raw.get("id")) if raw else None
+        except Exception as exc:
+            logger.warning("native stop-loss placement failed on %s: %s", exchange, exc)
+            return None
         finally:
             await client.close()
 

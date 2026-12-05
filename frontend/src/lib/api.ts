@@ -91,6 +91,11 @@ export interface StrategyCatalogItem {
   default_symbol: string;
   default_params: Record<string, unknown>;
   sparkline: number[];
+  benchmark_source?: string;
+  default_timeframe?: string;
+  default_market_type?: string;
+  default_risk?: Record<string, string>;
+  backtest_only?: boolean;
 }
 
 export interface BotInstance {
@@ -99,6 +104,7 @@ export interface BotInstance {
   strategy_name: string;
   symbol: string;
   market_type: string;
+  timeframe?: string;
   mode: string;
   params_json: Record<string, unknown>;
   risk_config_json: Record<string, unknown>;
@@ -216,8 +222,10 @@ export interface BacktestRun {
   market_type: string;
   timeframe: string;
   params_json: Record<string, unknown>;
-  metrics_json: Record<string, number>;
-  oos_metrics_json: Record<string, number>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  metrics_json: Record<string, any>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  oos_metrics_json: Record<string, any>;
   equity_curve_json: { time: number; equity: number }[];
   trades: {
     entry_time: number;
@@ -228,6 +236,7 @@ export interface BacktestRun {
     exit_price: number;
     net_pnl_usd: number;
     fees_usd: number;
+    funding_usd?: number;
     reason: string;
   }[];
   created_at: string;
@@ -251,7 +260,8 @@ export interface AiReviewReport {
   provider: string;
   model_name: string;
   summary_md: string;
-  metrics_json: Record<string, number>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  metrics_json: Record<string, any>;
   created_at: string;
 }
 
@@ -586,6 +596,7 @@ export const api = {
     strategy_name: string;
     symbol: string;
     market_type?: string;
+    timeframe?: string;
     mode?: string;
     params_json: Record<string, unknown>;
     risk_config_json: Record<string, unknown>;
@@ -596,6 +607,15 @@ export const api = {
     }),
   startBot: (id: string) => apiRequest<BotInstance>(`/bots/${id}/start`, { method: "POST" }),
   stopBot: (id: string) => apiRequest<BotInstance>(`/bots/${id}/stop`, { method: "POST" }),
+  cancelBotOrders: (id: string) =>
+    apiRequest<{ bot_id: string; canceled_count: number }>(`/bots/${id}/cancel-orders`, {
+      method: "POST",
+    }),
+  flattenBot: (id: string) =>
+    apiRequest<{ bot: BotInstance; flattened: boolean; reason: string; order_id: string | null }>(
+      `/bots/${id}/flatten`,
+      { method: "POST" }
+    ),
   killBot: (id: string) => apiRequest<BotInstance>(`/bots/${id}/kill`, { method: "POST" }),
   killAllBots: () => apiRequest<{ killed_count: number }>("/bots/kill-all", { method: "POST" }),
   reconcileOrders: () => apiRequest<ReconcileResponse>("/bots/reconcile", { method: "POST" }),

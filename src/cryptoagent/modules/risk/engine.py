@@ -30,6 +30,10 @@ class RiskFirewall:
         risk_config: dict[str, Any],
         credits_below_threshold: bool,
         ai_risk_mode: str = "NORMAL",
+        daily_loss_usd: Decimal = Decimal("0"),
+        account_drawdown_pct: Decimal = Decimal("0"),
+        account_gross_exposure_usd: Decimal = Decimal("0"),
+        consecutive_losses: int = 0,
     ) -> RiskDecision:
         if bot_state == "circuit_broken":
             return RiskDecision(False, Decimal("0"), False, "bot_circuit_broken")
@@ -64,7 +68,32 @@ class RiskFirewall:
                 f"exceeds_max_order_notional:{notional}>{max_notional}",
             )
 
-        enforce_reduce_only = bot_state == "reduce_only" or credits_below_threshold or ai_halt_all
+        # ---- Account-level hard limits (all optional; only enforced when configured > 0)
+        account_breach: str | None = None
+        max_daily = Decimal(str(risk_config.get("max_daily_loss_usd", 0) or 0))
+        max_dd = Decimal(str(risk_config.get("max_account_drawdown_pct", 0) or 0))
+        max_gross = Decimal(str(risk_config.get("max_gross_exposure_usd", 0) or 0))
+        max_streak = int(risk_config.get("max_consecutive_losses", 0) or 0)
+        if max_daily > 0 and daily_loss_usd >= max_daily:
+            account_breach = "daily_loss_limit_breached"
+        elif max_dd > 0 and account_drawdown_pct >= max_dd:
+            account_breach = "account_drawdown_limit_breached"
+        elif max_streak > 0 and consecutive_losses >= max_streak:
+            account_breach = "consecutive_loss_circuit_breaker"
+
+        adds_exposure = (side == "buy" and current_position_qty >= 0) or (
+            side == "sell" and current_position_qty <= 0
+        )
+        if max_gross > 0 and adds_exposure and account_breach is None:
+            if account_gross_exposure_usd + notional > max_gross:
+                return RiskDecision(False, Decimal("0"), False, "max_gross_exposure_exceeded")
+
+        enforce_reduce_only = (
+            bot_state == "reduce_only"
+            or credits_below_threshold
+            or ai_halt_all
+            or account_breach is not None
+        )
         if enforce_reduce_only:
             if side == "sell" and current_position_qty > 0:
                 capped = min(effective_qty, current_position_qty)
@@ -72,11 +101,12 @@ class RiskFirewall:
             if side == "buy" and current_position_qty < 0:
                 capped = min(effective_qty, abs(current_position_qty))
                 return RiskDecision(True, capped, True, "reduce_only_close_short_allowed")
-            return RiskDecision(
-                False,
-                Decimal("0"),
-                True,
-                "ai_regime_halt_all" if ai_halt_all else "reduce_only_blocks_new_exposure",
-            )
+            if account_breach is not None and not ai_halt_all:
+                block_reason = account_breach
+            elif ai_halt_all:
+                block_reason = "ai_regime_halt_all"
+            else:
+                block_reason = "reduce_only_blocks_new_exposure"
+            return RiskDecision(False, Decimal("0"), True, block_reason)
 
         return RiskDecision(True, effective_qty, False, "ok")

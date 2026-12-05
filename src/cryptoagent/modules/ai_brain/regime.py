@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -178,5 +179,10 @@ async def get_latest_regime(
         select(AiRegimeSnapshot).order_by(AiRegimeSnapshot.id.desc()).limit(1)
     )
     if latest is not None:
-        return latest
+        max_age = max(int(settings.ai_regime_interval_seconds * 3), 3600)
+        created = latest.created_at
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=UTC)
+        if (datetime.now(UTC) - created).total_seconds() <= max_age:
+            return latest
     return await refresh_global_regime(session, market_hub=market_hub, settings=settings)

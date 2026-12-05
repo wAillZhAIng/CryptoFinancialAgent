@@ -285,6 +285,12 @@ async def get_portfolio_summary(
         "total_fills": summary.total_fills,
         "win_rate_pct": str(summary.win_rate_pct),
         "equity_curve": summary.equity_curve,
+        "expectancy_usd": str(summary.expectancy_usd),
+        "profit_factor": str(summary.profit_factor),
+        "max_drawdown_pct": str(summary.max_drawdown_pct),
+        "long_realized_pnl_usd": str(summary.long_realized_pnl_usd),
+        "short_realized_pnl_usd": str(summary.short_realized_pnl_usd),
+        "closed_trades": summary.closed_trades,
     }
 
 
