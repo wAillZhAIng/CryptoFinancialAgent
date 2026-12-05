@@ -354,13 +354,19 @@ class MarketDataHub:
                 days,
                 type(exc).__name__,
             )
+            self._live_backoff_until = time.monotonic() + 60.0
         finally:
             await client.close()
 
-        self.last_history_source = "cache_fallback"
-        self.last_history_bars = 0
+        self.last_history_source = "simulated_fallback" if days > 2 else "cache_fallback"
         self.last_history_expected = target_bars
-        return resample_candles(self.get_candles(sym, 240), tf)
+        if days > 2:
+            sim_bars = self._build_simulated_history(sym, step_sec, target_bars)
+            self.last_history_bars = len(sim_bars)
+            return sim_bars
+        cached_bars = resample_candles(self.get_candles(sym, 240), tf)
+        self.last_history_bars = len(cached_bars)
+        return cached_bars
 
     async def fetch_historical_funding_rates(
         self, symbol: str, *, lookback_days: int = 30

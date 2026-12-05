@@ -201,8 +201,19 @@ async def list_strategies(
     items: list[StrategyCatalogItem] = []
     for sp in specs:
         sym = sp["default_symbol"]
-        candles = hub.get_candles(sym, 240)
-        funding_rates = hub._simulated_funding(sym, 7) if sp["name"] == "funding_carry" else None
+        if src_tag == "live_benchmark":
+            candles = hub.get_closed_candles(sym, "1h")
+            if len(candles) < 40:
+                candles = hub.get_candles(sym, 240)
+            tf_bench = "1h" if len(candles) >= 40 else "15m"
+            days_bench = 30
+        else:
+            candles = hub._build_simulated_history(sym, 3600, 720)
+            tf_bench = "1h"
+            days_bench = 30
+        funding_rates = (
+            hub._simulated_funding(sym, days_bench) if sp["name"] == "funding_carry" else None
+        )
         try:
             out = run_backtest_with_oos(
                 candles,
@@ -210,11 +221,11 @@ async def list_strategies(
                     strategy_name=sp["name"],
                     symbol=sym,
                     market_type=sp["default_market_type"],
-                    timeframe="15m",
+                    timeframe=tf_bench,
                     initial_capital=Decimal("10000"),
                     params=dict(sp["default_params"]),
                     leverage=sp["leverage"],
-                    lookback_days=3,
+                    lookback_days=days_bench,
                     funding_rates=funding_rates,
                 ),
             )
