@@ -462,8 +462,8 @@ async def test_timeout_reconcile_fail_closed_perp_portfolio_and_api_v4(tmp_path:
                 )
             ).json()
             assert pbot["timeframe"] == "1h"
-            assert Decimal(pbot["risk_config_json"]["stop_loss_pct"]) == Decimal("2.5")
-            assert Decimal(pbot["risk_config_json"]["take_profit_pct"]) == Decimal("8.0")
+            assert Decimal(pbot["risk_config_json"]["stop_loss_pct"]) == Decimal("3.5")
+            assert Decimal(pbot["risk_config_json"]["take_profit_pct"]) == Decimal("18.0")
             await client.post(f"/api/v1/bots/{pbot['id']}/start", headers=h)
 
             # 6. Perp SHORT accounting in Portfolio Service + Emergency Flatten + AI Review PnL

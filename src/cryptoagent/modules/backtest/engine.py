@@ -25,6 +25,7 @@ from cryptoagent.modules.market_data.hub import CandleBar
 from cryptoagent.modules.strategy.base import (
     STRATEGY_DEFAULT_RISK,
     TradeSignal,
+    _atr_pct,
     get_strategy,
 )
 
@@ -471,6 +472,10 @@ def _simulate_slice(
     trail_arm_pct = Decimal(
         str(params.get("trailing_arm_pct", trail_arm_default) or 0)
     ) / Decimal("100")
+    use_atr_sl = "stop_loss_pct" not in params and float(default_risk.get("atr_sl_mult", 0)) > 0
+    atr_sl_mult = Decimal(str(default_risk.get("atr_sl_mult", 0)))
+    atr_arm_mult = Decimal(str(default_risk.get("atr_trail_arm_mult", 0)))
+    atr_tr_mult = Decimal(str(default_risk.get("atr_trail_mult", 0)))
     guard_enabled = cfg.strategy_name != "ping_pong_demo"
     slip = cfg.slippage_bps / _BPS
     grid_step = _grid_step(params)
@@ -536,47 +541,60 @@ def _simulate_slice(
                     sim.open_or_add("short", sig.qty, fill, bar.time)
         pending = None
 
-        # 3) Intrabar SL -> armed trailing -> TP using High/Low (conservative ordering)
-        if guard_enabled and sim.qty > 0 and sim.entry > 0:
-            sim.peak = max(sim.peak, bar.high)
-            sl_px = sim.entry * (one - sl_pct)
-            tp_px = sim.entry * (one + tp_pct)
-            trail_px = sim.peak * (one - trail_pct)
-            armed = sim.peak >= sim.entry * (one + trail_arm_pct)
-            exit_px: Decimal | None = None
-            reason = ""
-            if sl_pct > 0 and bar.low <= sl_px:
-                exit_px, reason = min(bar.open, sl_px), f"sl_triggered(-{sl_pct * 100:.2f}%)"
-            elif trail_pct > 0 and armed and bar.low <= trail_px:
-                exit_px = min(bar.open, trail_px)
-                reason = f"trailing_stop(-{trail_pct * 100:.2f}%)"
-            elif tp_pct > 0 and bar.high >= tp_px:
-                exit_px, reason = max(bar.open, tp_px), f"tp_triggered(+{tp_pct * 100:.2f}%)"
-            if exit_px is not None:
-                fill = (exit_px * (one - slip)).quantize(
-                    Decimal("0.01"), rounding=ROUND_HALF_UP
+        # 3) Intrabar SL -> armed trailing -> TP using High/Low (ATR-adaptive when not overridden)
+        if guard_enabled and sim.qty != 0 and sim.entry > 0:
+            eff_sl, eff_arm, eff_trail = sl_pct, trail_arm_pct, trail_pct
+            if use_atr_sl:
+                win = _make_signal_window(candles, idx)[-30:]
+                atr_f = Decimal(
+                    str(_atr_pct(win, [float(c.close) for c in win], 14) / 100.0)
                 )
-                sim.close_part("long", sim.qty, fill, bar.time, reason)
-        elif guard_enabled and sim.qty < 0 and sim.entry > 0:
-            sim.trough = bar.low if sim.trough <= 0 else min(sim.trough, bar.low)
-            sl_px = sim.entry * (one + sl_pct)
-            tp_px = sim.entry * (one - tp_pct)
-            trail_px = sim.trough * (one + trail_pct)
-            armed = sim.trough <= sim.entry * (one - trail_arm_pct)
-            exit_px = None
-            reason = ""
-            if sl_pct > 0 and bar.high >= sl_px:
-                exit_px, reason = max(bar.open, sl_px), f"sl_triggered(-{sl_pct * 100:.2f}%)"
-            elif trail_pct > 0 and armed and bar.high >= trail_px:
-                exit_px = max(bar.open, trail_px)
-                reason = f"trailing_stop(-{trail_pct * 100:.2f}%)"
-            elif tp_pct > 0 and bar.low <= tp_px:
-                exit_px, reason = min(bar.open, tp_px), f"tp_triggered(+{tp_pct * 100:.2f}%)"
-            if exit_px is not None:
-                fill = (exit_px * (one + slip)).quantize(
-                    Decimal("0.01"), rounding=ROUND_HALF_UP
-                )
-                sim.close_part("short", abs(sim.qty), fill, bar.time, reason)
+                if atr_f > 0:
+                    eff_sl = max(sl_pct, min(Decimal("0.095"), atr_f * atr_sl_mult))
+                    if atr_arm_mult > 0:
+                        eff_arm = max(trail_arm_pct, min(Decimal("0.12"), atr_f * atr_arm_mult))
+                    if atr_tr_mult > 0:
+                        eff_trail = max(trail_pct, min(Decimal("0.08"), atr_f * atr_tr_mult))
+            if sim.qty > 0:
+                sim.peak = max(sim.peak, bar.high)
+                sl_px = sim.entry * (one - eff_sl)
+                tp_px = sim.entry * (one + tp_pct)
+                trail_px = sim.peak * (one - eff_trail)
+                armed = sim.peak >= sim.entry * (one + eff_arm)
+                exit_px: Decimal | None = None
+                reason = ""
+                if eff_sl > 0 and bar.low <= sl_px:
+                    exit_px, reason = min(bar.open, sl_px), f"sl_triggered(-{eff_sl * 100:.2f}%)"
+                elif eff_trail > 0 and armed and bar.low <= trail_px:
+                    exit_px = min(bar.open, trail_px)
+                    reason = f"trailing_stop(-{eff_trail * 100:.2f}%)"
+                elif tp_pct > 0 and bar.high >= tp_px:
+                    exit_px, reason = max(bar.open, tp_px), f"tp_triggered(+{tp_pct * 100:.2f}%)"
+                if exit_px is not None:
+                    fill = (exit_px * (one - slip)).quantize(
+                        Decimal("0.01"), rounding=ROUND_HALF_UP
+                    )
+                    sim.close_part("long", sim.qty, fill, bar.time, reason)
+            else:
+                sim.trough = bar.low if sim.trough <= 0 else min(sim.trough, bar.low)
+                sl_px = sim.entry * (one + eff_sl)
+                tp_px = sim.entry * (one - tp_pct)
+                trail_px = sim.trough * (one + eff_trail)
+                armed = sim.trough <= sim.entry * (one - eff_arm)
+                exit_px = None
+                reason = ""
+                if eff_sl > 0 and bar.high >= sl_px:
+                    exit_px, reason = max(bar.open, sl_px), f"sl_triggered(-{eff_sl * 100:.2f}%)"
+                elif eff_trail > 0 and armed and bar.high >= trail_px:
+                    exit_px = max(bar.open, trail_px)
+                    reason = f"trailing_stop(-{eff_trail * 100:.2f}%)"
+                elif tp_pct > 0 and bar.low <= tp_px:
+                    exit_px, reason = min(bar.open, tp_px), f"tp_triggered(+{tp_pct * 100:.2f}%)"
+                if exit_px is not None:
+                    fill = (exit_px * (one + slip)).quantize(
+                        Decimal("0.01"), rounding=ROUND_HALF_UP
+                    )
+                    sim.close_part("short", abs(sim.qty), fill, bar.time, reason)
 
         # 4) Perp liquidation: maintenance margin breach at the intrabar worst price
         if perp and sim.qty != 0:
@@ -699,14 +717,19 @@ def _simulate_carry(
     max_dd = 0.0
     prev_equity = cfg.initial_capital
 
-    def rates_upto(ts: int) -> tuple[Decimal, Decimal]:
+    def rates_upto(ts: int) -> tuple[Decimal, Decimal, Decimal]:
         if not slots:
-            return default_rate, default_rate
+            return default_rate, default_rate, default_rate
         pos = bisect.bisect_right(slots, ts // _FUNDING_SLOT * _FUNDING_SLOT)
         if pos <= 0:
-            return default_rate, default_rate
+            return default_rate, default_rate, default_rate
         last3 = slot_rates[max(0, pos - 3) : pos]
-        return slot_rates[pos - 1], sum(last3, _ZERO) / Decimal(len(last3))
+        last12 = slot_rates[max(0, pos - 12) : pos]
+        return (
+            slot_rates[pos - 1],
+            sum(last3, _ZERO) / Decimal(len(last3)),
+            sum(last12, _ZERO) / Decimal(len(last12)),
+        )
 
     for idx, bar in enumerate(candles):
         closes.append(bar.close)
@@ -721,7 +744,7 @@ def _simulate_carry(
         elif slot != last_slot:
             last_slot = slot
             if qty > 0:
-                rate, _avg = rates_upto(bar.time)
+                rate, _avg3, _avg12 = rates_upto(bar.time)
                 pay = (qty * bar.open * rate).quantize(Decimal("0.00000001"))
                 cash += pay
                 total_funding_pnl += pay
@@ -829,9 +852,10 @@ def _simulate_carry(
         prev_equity = equity
         equity_curve.append({"time": bar.time, "equity": round(float(equity), 2)})
 
-        latest, avg3 = rates_upto(bar.time)
+        latest, avg3, avg12 = rates_upto(bar.time)
         params["_runtime_funding_rate_8h"] = str(latest)
         params["_runtime_funding_avg_3"] = str(avg3)
+        params["_runtime_funding_avg_12"] = str(avg12)
         params["_market_type"] = "perp"
         pending = strategy.evaluate(
             price_history=closes,

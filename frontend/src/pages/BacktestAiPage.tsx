@@ -68,8 +68,8 @@ export function BacktestAiPage({
   const [strategyName, setStrategyName] = useState("simple_momentum");
   const [symbol, setSymbol] = useState("BTC/USDT");
   const [marketType, setMarketType] = useState<"spot" | "perp">("spot");
-  const [timeframe, setTimeframe] = useState<"15m" | "30m" | "1h" | "4h">("15m");
-  const [lookbackDays, setLookbackDays] = useState<number>(30);
+  const [timeframe, setTimeframe] = useState<"15m" | "30m" | "1h" | "4h">("4h");
+  const [lookbackDays, setLookbackDays] = useState<number>(90);
   const [leverage, setLeverage] = useState<number>(2);
   const [sizingMode, setSizingMode] = useState<"pct" | "qty">("pct");
   const [orderPct, setOrderPct] = useState("20");
@@ -207,6 +207,11 @@ export function BacktestAiPage({
                       setMarketType("perp");
                       setTimeframe("1h");
                       setOrderPct("80");
+                      setSizingMode("pct");
+                    } else {
+                      setMarketType("perp");
+                      setTimeframe("4h");
+                      setOrderPct("20");
                       setSizingMode("pct");
                     }
                   }}

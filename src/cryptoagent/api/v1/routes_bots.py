@@ -118,7 +118,7 @@ async def list_strategies(
             "category": "Arbitrage",
             "description": (
                 "1:1 Spot Long + Perp Short delta-neutral carry: harvests 8h perp funding "
-                "with near-zero directional beta and auto-exits sustained negative funding."
+                "with 4-day exit hysteresis and near-zero directional drawdown."
             ),
             "default_symbol": "BTC/USDT",
             "default_timeframe": "1h",
@@ -126,8 +126,8 @@ async def list_strategies(
             "leverage": 2,
             "default_params": {
                 "order_pct_equity": "80",
-                "min_annualized_funding_pct": "8.0",
-                "exit_funding_8h_bps": "-0.5",
+                "min_annualized_funding_pct": "4.0",
+                "exit_funding_8h_bps": "-1.5",
             },
         },
         {
@@ -139,7 +139,7 @@ async def list_strategies(
                 "breakouts, shorts bear breakdowns on Perp, protects Spot in cash."
             ),
             "default_symbol": "BTC/USDT",
-            "default_timeframe": "1h",
+            "default_timeframe": "4h",
             "default_market_type": "perp",
             "leverage": 2,
             "default_params": {"order_pct_equity": "20", "order_qty": "0.005"},
@@ -153,7 +153,7 @@ async def list_strategies(
                 "knives in strong crashes and captures range reversals cleanly."
             ),
             "default_symbol": "SOL/USDT",
-            "default_timeframe": "1h",
+            "default_timeframe": "4h",
             "default_market_type": "perp",
             "leverage": 2,
             "default_params": {"order_pct_equity": "20", "rsi_period": 14, "order_qty": "1.5"},
@@ -167,7 +167,7 @@ async def list_strategies(
                 "anchor drift, pauses long exposure in bear trends, and shorts on Perp."
             ),
             "default_symbol": "ETH/USDT",
-            "default_timeframe": "15m",
+            "default_timeframe": "4h",
             "default_market_type": "perp",
             "leverage": 2,
             "default_params": {
@@ -185,7 +185,7 @@ async def list_strategies(
                 "and hard 3% stop-loss risk budget."
             ),
             "default_symbol": "BNB/USDT",
-            "default_timeframe": "1h",
+            "default_timeframe": "4h",
             "default_market_type": "perp",
             "leverage": 2,
             "default_params": {
