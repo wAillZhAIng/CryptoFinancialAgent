@@ -232,7 +232,6 @@ async def process_trc20_transfers(
     transfers: list[ChainTrc20Transfer],
 ) -> DepositPollSummary:
     """Strictly verify contract, match unique pay_amount, credit user + 5% referral rebate."""
-    from cryptoagent.modules.notifications.service import notify_user_event
 
     await expire_stale_deposit_orders(session)
     now = datetime.now(UTC)
@@ -311,17 +310,6 @@ async def process_trc20_transfers(
                 metadata={"tx_hash": tx.tx_hash, "amount": str(tx.amount), "network": network},
             )
             matched += 1
-            await notify_user_event(
-                session,
-                user_id=order.user_id,
-                event_key="deposit_paid",
-                text=(
-                    f"✅ TRC-20 Deposit Confirmed ({network})\n"
-                    f"Amount: +{tx.amount.normalize()} Credits\n"
-                    f"TxHash: {tx.tx_hash[:18]}..."
-                ),
-                settings=settings,
-            )
         else:
             session.add(
                 UnmatchedChainTx(

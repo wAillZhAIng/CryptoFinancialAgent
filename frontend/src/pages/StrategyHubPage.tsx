@@ -57,6 +57,27 @@ export function StrategyHubPage({
 
   const filtered = strategies.filter((s) => category === "All" || s.category === category);
 
+  function stratTitle(item?: StrategyCatalogItem): string {
+    if (!item) return selectedStrat;
+    const key = `strat_${item.name}_title`;
+    const translated = t(key);
+    return translated !== key ? translated : item.title;
+  }
+
+  function stratDesc(item: StrategyCatalogItem): string {
+    const key = `strat_${item.name}_desc`;
+    const translated = t(key);
+    return translated !== key ? translated : item.description;
+  }
+
+  function catLabel(cat: string): string {
+    if (cat === "Arbitrage") return t("catArbitrage");
+    if (cat === "Trend") return t("catTrend");
+    if (cat === "Grid") return t("catGrid");
+    if (cat === "DCA") return t("catDca");
+    return cat;
+  }
+
   function pickStrategy(item: StrategyCatalogItem) {
     setSelectedStrat(item.name);
     setSymbol(item.default_symbol);
@@ -93,9 +114,7 @@ export function StrategyHubPage({
             ? "live"
             : botMode;
       if (targetMode === "live" && !user.accepted_live_risk_at) {
-        const ok = window.confirm(
-          "您正在启动【真钱实盘 LIVE】机器人！请确认您已充分知晓数字资产高波动与本金亏损风险，且本平台仅作为自动化软件工具执行交易。"
-        );
+        const ok = window.confirm(t("liveRiskConfirm"));
         if (!ok) {
           setLaunching(false);
           return;
@@ -149,10 +168,10 @@ export function StrategyHubPage({
         <div className="flex flex-wrap gap-2">
           {[
             { id: "All", label: t("filterAll") },
-            { id: "Arbitrage", label: "套利 / Carry" },
+            { id: "Arbitrage", label: t("filterArbitrage") },
             { id: "Trend", label: t("filterTrend") },
             { id: "Grid", label: t("filterGrid") },
-            { id: "DCA", label: "DCA 定投" },
+            { id: "DCA", label: t("filterDca") },
           ].map((pill) => (
             <button
               key={pill.id}
@@ -183,15 +202,17 @@ export function StrategyHubPage({
               >
                 <div className="flex items-start justify-between gap-2 mb-2">
                   <div>
-                    <h3 className="font-semibold text-base text-slate-100">{item.title}</h3>
-                    <p className="text-[11px] text-slate-400 mt-0.5">{item.description}</p>
+                    <h3 className="font-semibold text-base text-slate-100">{stratTitle(item)}</h3>
+                    <p className="text-[11px] text-slate-400 mt-0.5">{stratDesc(item)}</p>
                   </div>
                   <div className="flex flex-col items-end gap-1 shrink-0">
                     <span className="px-2 py-0.5 rounded-md text-[11px] font-medium bg-[#1a2236] text-indigo-300 border border-[#2a3654]">
-                      {item.category}
+                      {catLabel(item.category)}
                     </span>
                     <span className="px-1.5 py-0.5 rounded text-[9px] font-mono bg-[#0b0e14] text-slate-400 border border-[#1f283d]">
-                      {item.benchmark_source === "live_benchmark" ? "Real Bench" : "Sim Bench"}
+                      {item.benchmark_source === "live_benchmark"
+                        ? t("realBenchBadge")
+                        : t("simBenchBadge")}
                     </span>
                   </div>
                 </div>
@@ -248,7 +269,7 @@ export function StrategyHubPage({
             {t("wizardTitle")}
           </div>
           <div className="text-xs text-indigo-300 mt-1 font-mono">
-            {currentStrat?.title || selectedStrat}
+            {stratTitle(currentStrat)}
           </div>
         </div>
 
@@ -327,14 +348,14 @@ export function StrategyHubPage({
             <div>
               <div className="flex items-center justify-between mb-1">
                 <label className="text-[11px] text-slate-400">
-                  {sizingMode === "pct" ? "单笔仓位 (% 资金)" : t("orderQty")}
+                  {sizingMode === "pct" ? t("sizingPctLabel") : t("orderQty")}
                 </label>
                 <button
                   type="button"
                   onClick={() => setSizingMode((m) => (m === "pct" ? "qty" : "pct"))}
                   className="text-[10px] text-indigo-300 hover:text-indigo-200 underline cursor-pointer"
                 >
-                  {sizingMode === "pct" ? "固定币数" : "%资金"}
+                  {sizingMode === "pct" ? t("switchFixedQty") : t("switchPctCapital")}
                 </button>
               </div>
               {sizingMode === "pct" ? (
@@ -354,7 +375,7 @@ export function StrategyHubPage({
                     step="100"
                     min="50"
                     required
-                    title="分配资金 (USD)"
+                    title={t("capitalAllocTitle")}
                     value={capitalAlloc}
                     onChange={(e) => setCapitalAlloc(e.target.value)}
                     className="w-full px-2.5 py-2 rounded-xl bg-[#0b0e14] border border-[#24304a] text-xs tabular-nums focus:border-indigo-500 focus:outline-none"
@@ -391,18 +412,18 @@ export function StrategyHubPage({
           {/* Market Type, Timeframe & Leverage + Account Risk + TP/SL */}
           <div className="grid grid-cols-3 gap-2">
             <div>
-              <label className="block text-[10px] text-slate-400 mb-1">市场 (Spot/Perp)</label>
+              <label className="block text-[10px] text-slate-400 mb-1">{t("marketTypeLabel")}</label>
               <select
                 value={marketType}
                 onChange={(e) => setMarketType(e.target.value as "spot" | "perp")}
                 className="w-full px-2 py-2 rounded-xl bg-[#0b0e14] border border-[#24304a] text-xs focus:border-indigo-500 focus:outline-none"
               >
-                <option value="spot">Spot (1x)</option>
-                <option value="perp">Perp 合约</option>
+                <option value="spot">{t("spotOption")}</option>
+                <option value="perp">{t("perpOption")}</option>
               </select>
             </div>
             <div>
-              <label className="block text-[10px] text-slate-400 mb-1">K线周期 (闭柱)</label>
+              <label className="block text-[10px] text-slate-400 mb-1">{t("timeframeLabel")}</label>
               <select
                 value={timeframe}
                 onChange={(e) => setTimeframe(e.target.value as "15m" | "30m" | "1h" | "4h")}
@@ -415,7 +436,7 @@ export function StrategyHubPage({
               </select>
             </div>
             <div>
-              <label className="block text-[10px] text-slate-400 mb-1">杠杆 (合约)</label>
+              <label className="block text-[10px] text-slate-400 mb-1">{t("leverageLabel")}</label>
               <input
                 type="number"
                 min="1"
@@ -430,7 +451,7 @@ export function StrategyHubPage({
           </div>
           <div className="grid grid-cols-2 gap-2.5">
             <div>
-              <label className="block text-[10px] text-slate-400 mb-1">日最大亏损限额 ($)</label>
+              <label className="block text-[10px] text-slate-400 mb-1">{t("maxDailyLossLabel")}</label>
               <input
                 type="number"
                 min="0"
@@ -441,7 +462,7 @@ export function StrategyHubPage({
               />
             </div>
             <div>
-              <label className="block text-[10px] text-slate-400 mb-1">账户最大回撤熔断 (%)</label>
+              <label className="block text-[10px] text-slate-400 mb-1">{t("maxDrawdownLimitLabel")}</label>
               <input
                 type="number"
                 min="0"
@@ -455,38 +476,38 @@ export function StrategyHubPage({
           </div>
           <div className="grid grid-cols-3 gap-2">
             <div>
-              <label className="block text-[10px] text-emerald-400 mb-1">止盈 TP (%)</label>
+              <label className="block text-[10px] text-emerald-400 mb-1">{t("tpLabel")}</label>
               <input
                 type="number"
                 step="0.5"
                 min="0"
                 value={takeProfitPct}
                 onChange={(e) => setTakeProfitPct(e.target.value)}
-                placeholder="0=关闭"
+                placeholder={t("zeroToDisable")}
                 className="w-full px-2.5 py-1.5 rounded-xl bg-[#0b0e14] border border-[#24304a] text-xs tabular-nums focus:border-emerald-500 focus:outline-none"
               />
             </div>
             <div>
-              <label className="block text-[10px] text-rose-400 mb-1">止损 SL (%)</label>
+              <label className="block text-[10px] text-rose-400 mb-1">{t("slLabel")}</label>
               <input
                 type="number"
                 step="0.5"
                 min="0"
                 value={stopLossPct}
                 onChange={(e) => setStopLossPct(e.target.value)}
-                placeholder="0=关闭"
+                placeholder={t("zeroToDisable")}
                 className="w-full px-2.5 py-1.5 rounded-xl bg-[#0b0e14] border border-[#24304a] text-xs tabular-nums focus:border-rose-500 focus:outline-none"
               />
             </div>
             <div>
-              <label className="block text-[10px] text-amber-400 mb-1">追踪止盈 (%)</label>
+              <label className="block text-[10px] text-amber-400 mb-1">{t("trailingStopLabel")}</label>
               <input
                 type="number"
                 step="0.5"
                 min="0"
                 value={trailingStopPct}
                 onChange={(e) => setTrailingStopPct(e.target.value)}
-                placeholder="0=关闭"
+                placeholder={t("zeroToDisable")}
                 className="w-full px-2.5 py-1.5 rounded-xl bg-[#0b0e14] border border-[#24304a] text-xs tabular-nums focus:border-amber-500 focus:outline-none"
               />
             </div>

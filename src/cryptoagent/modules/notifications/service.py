@@ -15,11 +15,11 @@ from cryptoagent.models.tables import User
 logger = logging.getLogger(__name__)
 
 DEFAULT_ALERT_PREFS: dict[str, bool] = {
-    "deposit_paid": True,
-    "rebate_earned": True,
     "low_credits": True,
     "bot_risk": True,
 }
+
+DISABLED_ALERT_EVENTS: frozenset[str] = frozenset({"deposit_paid", "rebate_earned"})
 
 
 async def send_telegram_message(*, bot_token: str, chat_id: str, text: str) -> bool:
@@ -45,6 +45,8 @@ async def notify_user_event(
     text: str,
     settings: Settings,
 ) -> bool:
+    if event_key in DISABLED_ALERT_EVENTS:
+        return False
     user = await session.scalar(select(User).where(User.id == user_id))
     if user is None or not user.telegram_chat_id:
         return False

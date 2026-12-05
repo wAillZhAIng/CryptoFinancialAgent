@@ -44,8 +44,6 @@ export function SecurityAdminPage({
   // Telegram settings
   const [tgChatId, setTgChatId] = useState(user.telegram_chat_id || "");
   const [alertPrefs, setAlertPrefs] = useState<Record<string, boolean>>({
-    deposit_paid: true,
-    rebate_earned: true,
     low_credits: true,
     bot_risk: true,
   });
@@ -402,8 +400,6 @@ export function SecurityAdminPage({
           </div>
           <div className="grid grid-cols-2 gap-2.5 text-xs">
             {[
-              ["deposit_paid", "TRC-20 充值到账提醒"],
-              ["rebate_earned", "5% 邀请返利入账提醒"],
               ["low_credits", "燃料费不足 / 只减仓预警"],
               ["bot_risk", "熔断 / 风控拦截告警"],
             ].map(([k, label]) => (

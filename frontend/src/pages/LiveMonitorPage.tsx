@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { OctagonX, Pause, Play, RefreshCw, ShieldAlert, Terminal } from "lucide-react";
+import { OctagonX, Pause, Play, RefreshCw, ShieldAlert } from "lucide-react";
 import { StatusBadge } from "../components/StatusBadge";
 import { TradingChart } from "../components/TradingChart";
 import { useI18n } from "../i18n/translations";
@@ -23,7 +23,7 @@ export function LiveMonitorPage({
   creditAccount,
   orders,
   ledger,
-  auditLogs,
+  auditLogs: _auditLogs,
   onRefresh,
   onToast,
 }: {
@@ -34,17 +34,18 @@ export function LiveMonitorPage({
   creditAccount: CreditAccount | null;
   orders: Order[];
   ledger: LedgerEntry[];
-  auditLogs: AuditLog[];
+  auditLogs?: AuditLog[];
   onRefresh: () => Promise<void>;
   onToast: (msg: string, type?: "ok" | "err") => void;
 }) {
+  void _auditLogs;
   const { t } = useI18n();
   const bot = bots.find((b) => b.id === selectedBotId) || bots[0] || null;
   const exAcct = bot ? keys.find((k) => k.id === bot.exchange_account_id) : null;
 
   const [candles, setCandles] = useState<Candle[]>([]);
   const [position, setPosition] = useState<BotPosition | null>(null);
-  const [bottomTab, setBottomTab] = useState<"orders" | "ledger" | "logs">("orders");
+  const [bottomTab, setBottomTab] = useState<"orders" | "ledger">("orders");
   const [busy, setBusy] = useState(false);
 
   const symbol = bot?.symbol || "BTC/USDT";
@@ -307,38 +308,6 @@ export function LiveMonitorPage({
               </div>
             </div>
           </div>
-
-          {/* AI Brain & Firewall Log */}
-          <div className="bg-[#0e131d] border border-[#1d2638] rounded-xl p-4">
-            <h3 className="text-xs font-bold text-slate-100 flex items-center gap-1.5 mb-2.5">
-              <Terminal className="w-4 h-4 text-cyan-400" />
-              {t("aiFirewallLog")}
-            </h3>
-            <div className="space-y-1.5 max-h-[195px] overflow-y-auto font-mono text-[11px]">
-              {auditLogs.slice(0, 12).map((log) => (
-                <div
-                  key={log.id}
-                  className="flex items-start gap-2 py-1 border-b border-[#171f30] last:border-0"
-                >
-                  <span className="text-slate-500 shrink-0">
-                    {new Date(log.created_at).toLocaleTimeString()}
-                  </span>
-                  <span
-                    className={`font-semibold shrink-0 ${
-                      log.action.includes("reject") || log.action.includes("kill")
-                        ? "text-rose-400"
-                        : log.action.includes("reduce_only")
-                          ? "text-amber-400"
-                          : "text-cyan-400"
-                    }`}
-                  >
-                    [{log.action}]
-                  </span>
-                  <span className="text-slate-300 truncate">{log.resource || "-"}</span>
-                </div>
-              ))}
-            </div>
-          </div>
         </div>
       </div>
 
@@ -349,7 +318,6 @@ export function LiveMonitorPage({
             [
               ["orders", t("tabOrders")],
               ["ledger", t("tabLedger")],
-              ["logs", t("tabLogs")],
             ] as const
           ).map(([id, label]) => (
             <button
@@ -433,19 +401,6 @@ export function LiveMonitorPage({
                 ))}
               </tbody>
             </table>
-          </div>
-        )}
-
-        {bottomTab === "logs" && (
-          <div className="space-y-1.5 font-mono text-xs">
-            {auditLogs.map((l) => (
-              <div key={l.id} className="flex flex-wrap gap-3 py-1.5 border-b border-[#151c2c]">
-                <span className="text-slate-500">{new Date(l.created_at).toLocaleString()}</span>
-                <span className="text-cyan-400 font-semibold">{l.action}</span>
-                <span className="text-slate-300">{l.resource}</span>
-                <span className="text-slate-500">{l.metadata_json ? JSON.stringify(l.metadata_json) : ""}</span>
-              </div>
-            ))}
           </div>
         )}
       </div>

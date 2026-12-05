@@ -222,9 +222,14 @@ async def get_notification_settings(
     user: User = Depends(get_current_user),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, Any]:
+    stored = {
+        k: bool(v)
+        for k, v in (user.alert_prefs_json or {}).items()
+        if k in DEFAULT_ALERT_PREFS
+    }
     return {
         "telegram_chat_id": user.telegram_chat_id or "",
-        "alert_prefs": {**DEFAULT_ALERT_PREFS, **(user.alert_prefs_json or {})},
+        "alert_prefs": {**DEFAULT_ALERT_PREFS, **stored},
         "bot_configured": bool(container.settings.telegram_bot_token.strip()),
     }
 
@@ -236,7 +241,8 @@ async def update_notification_settings(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     user.telegram_chat_id = (body.telegram_chat_id or "").strip() or None
-    user.alert_prefs_json = {**DEFAULT_ALERT_PREFS, **body.alert_prefs}
+    filtered = {k: bool(v) for k, v in body.alert_prefs.items() if k in DEFAULT_ALERT_PREFS}
+    user.alert_prefs_json = {**DEFAULT_ALERT_PREFS, **filtered}
     await db.commit()
     return {
         "telegram_chat_id": user.telegram_chat_id or "",
