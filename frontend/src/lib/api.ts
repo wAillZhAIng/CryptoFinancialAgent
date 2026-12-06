@@ -410,6 +410,116 @@ export interface UnmatchedChainTx {
   matched_user_id: string | null;
 }
 
+export interface AdminBotItem {
+  id: string;
+  user_id: string;
+  user_email: string;
+  exchange: string;
+  is_testnet: boolean;
+  strategy_name: string;
+  symbol: string;
+  market_type: string;
+  timeframe: string;
+  mode: string;
+  state: string;
+  created_at: string;
+}
+
+export interface AdminExchangeItem {
+  id: string;
+  user_email: string;
+  exchange: string;
+  is_testnet: boolean;
+  exchange_uid: string;
+  label: string | null;
+  can_withdraw: boolean;
+  status: string;
+  last_verified_at: string;
+}
+
+export interface AdminAuditLogItem {
+  id: number;
+  user_email: string;
+  action: string;
+  resource: string | null;
+  ip_addr: string | null;
+  metadata: Record<string, unknown> | null;
+  created_at: string;
+}
+
+export interface FactorySummary {
+  service: string;
+  generated_at: string;
+  env: string;
+  market_data_source: string;
+  tron_network: string;
+  broker_exchanges: string[];
+  users: {
+    total: number;
+    active: number;
+    suspended: number;
+    verified: number;
+    two_fa_enabled: number;
+    by_plan: Record<string, number>;
+  };
+  exchange_accounts: {
+    total: number;
+    active: number;
+    live_mainnet: number;
+    testnet: number;
+  };
+  bots: {
+    total: number;
+    active_total: number;
+    running: number;
+    reduce_only: number;
+    stopped: number;
+    killed: number;
+    live_active: number;
+    testnet_active: number;
+    paper_active: number;
+  };
+  trading: {
+    total_orders: number;
+    total_fills: number;
+    total_volume_usd: string;
+    total_fill_platform_fees: string;
+  };
+  finance: {
+    unearned_credits_liability: string;
+    available_credits: string;
+    frozen_credits: string;
+    recognized_revenue_credits: string;
+    platform_fees_captured: string;
+    subscription_credits: string;
+    total_topup_credits: string;
+    onchain_trc20_paid_total: string;
+    fee_shortfall_outstanding: string;
+    trial_balanced: boolean;
+    trial_discrepancy: string;
+    usdt_balanced: boolean;
+    usdt_discrepancy: string;
+    payment_integrity_ok: boolean;
+    receiver_pinned: boolean;
+    watcher_last_polled_at: string | null;
+    watcher_last_error: string | null;
+  };
+  ops_alerts: {
+    pending_deposits: number;
+    unresolved_unmatched_txs: number;
+    open_tickets: number;
+    security_blocks_24h: number;
+  };
+  ai_regime: {
+    regime: string;
+    risk_mode: string;
+    confidence: string;
+    provider: string;
+    model_name: string;
+    created_at: string;
+  } | null;
+}
+
 const ACCESS_KEY = "ca_access";
 const REFRESH_KEY = "ca_refresh";
 
@@ -764,4 +874,56 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ admin_reply, status }),
     }),
+  adminListAllBots: (state?: string, mode?: string) => {
+    const qs = new URLSearchParams();
+    if (state) qs.set("state", state);
+    if (mode) qs.set("mode", mode);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiRequest<AdminBotItem[]>(`/admin/bots${suffix}`);
+  },
+  adminSetBotState: (
+    botId: string,
+    state: "running" | "reduce_only" | "stopped" | "killed",
+    reason = "stationmaster_override"
+  ) =>
+    apiRequest<{ bot_id: string; prev_state: string; state: string }>(
+      `/admin/bots/${botId}/state`,
+      {
+        method: "POST",
+        body: JSON.stringify({ state, reason }),
+      }
+    ),
+  adminGlobalEmergency: (
+    action: "force_reduce_only" | "stop_all" | "kill_all",
+    mode_filter: "all" | "live" | "testnet" | "paper" = "all",
+    reason = "stationmaster_global_emergency"
+  ) =>
+    apiRequest<{ action: string; target_state: string; affected_count: number }>(
+      "/admin/bots/global-emergency",
+      {
+        method: "POST",
+        body: JSON.stringify({ action, mode_filter, reason }),
+      }
+    ),
+  adminUpdateFeePolicy: (
+    planTier: string,
+    payload: {
+      commission_bps: string;
+      min_fee_credit: string;
+      reduce_only_threshold: string;
+      max_active_bots: number;
+      max_llm_calls_day: number;
+    }
+  ) =>
+    apiRequest<FeePolicy>(`/admin/fee-policies/${planTier}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  adminListExchangeAccounts: () => apiRequest<AdminExchangeItem[]>("/admin/exchange-accounts"),
+  adminListAuditLogs: (action?: string, limit = 100) => {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (action) qs.set("action", action);
+    return apiRequest<AdminAuditLogItem[]>(`/admin/audit-logs?${qs.toString()}`);
+  },
+  adminRefreshAiRegime: () => apiRequest<AiRegimeSnapshot>("/admin/ai/refresh-regime", { method: "POST" }),
 };

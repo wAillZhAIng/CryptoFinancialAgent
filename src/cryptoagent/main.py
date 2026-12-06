@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 
 from cryptoagent.api.deps import AppContainer
 from cryptoagent.api.v1 import (
+    routes_admin_ops,
     routes_auth,
     routes_billing,
     routes_bots,
@@ -130,6 +131,7 @@ def create_app(
     app.include_router(routes_referral.router, prefix="/api/v1")
     app.include_router(routes_m3.router, prefix="/api/v1")
     app.include_router(routes_p0_p1.router, prefix="/api/v1")
+    app.include_router(routes_admin_ops.router, prefix="/api/v1")
 
     if (_FRONTEND_DIST / "index.html").exists():
         assets_dir = _FRONTEND_DIST / "assets"

@@ -5,7 +5,10 @@ __pycache__/
 .ruff_cache/
 .env
 *.db
+*.db-wal
+*.db-shm
 *.sqlite3
+data/
 dist/
 build/
 *.egg-info/

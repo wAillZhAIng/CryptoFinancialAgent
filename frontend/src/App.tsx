@@ -3,6 +3,7 @@ import {
   Activity,
   BookOpen,
   Brain,
+  Crown,
   Gift,
   Globe,
   LayoutDashboard,
@@ -42,6 +43,7 @@ import {
   type Ticker,
   type User,
 } from "./lib/api";
+import { AdminConsolePage, type AdminTabKey } from "./pages/AdminConsolePage";
 import { AuthPage } from "./pages/AuthPage";
 import { BacktestAiPage } from "./pages/BacktestAiPage";
 import { BillingVaultPage } from "./pages/BillingVaultPage";
@@ -54,6 +56,7 @@ import { TutorialPage } from "./pages/TutorialPage";
 
 type PageKey =
   | "overview"
+  | "admin"
   | "strategy"
   | "monitor"
   | "backtest"
@@ -62,11 +65,37 @@ type PageKey =
   | "tutorials"
   | "security";
 
+function resolveInitialRoute(): { page: PageKey; adminTab: AdminTabKey } {
+  const path = window.location.pathname.toLowerCase();
+  const params = new URLSearchParams(window.location.search);
+  const rawTab = (params.get("tab") || "").toLowerCase();
+  const validTabs: AdminTabKey[] = ["finance", "bots", "users", "ops", "audit"];
+  const adminTab: AdminTabKey = validTabs.includes(rawTab as AdminTabKey)
+    ? (rawTab as AdminTabKey)
+    : "finance";
+  if (path.startsWith("/admin") || params.get("page") === "admin") {
+    return { page: "admin", adminTab };
+  }
+  return { page: "overview", adminTab };
+}
+
 function AppShell() {
   const { locale, setLocale, t } = useI18n();
+  const initialRoute = resolveInitialRoute();
   const [user, setUser] = useState<User | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
-  const [page, setPage] = useState<PageKey>("overview");
+  const [page, setPageState] = useState<PageKey>(initialRoute.page);
+  const [adminTab, setAdminTab] = useState<AdminTabKey>(initialRoute.adminTab);
+  const setPage = useCallback((next: PageKey, nextAdminTab?: AdminTabKey) => {
+    setPageState(next);
+    if (next === "admin") {
+      const targetTab = nextAdminTab || "finance";
+      if (nextAdminTab) setAdminTab(nextAdminTab);
+      window.history.replaceState(null, "", `/admin?tab=${targetTab}`);
+    } else if (window.location.pathname.startsWith("/admin")) {
+      window.history.replaceState(null, "", "/");
+    }
+  }, []);
   const [envMode, setEnvMode] = useState<"ALL" | "PAPER" | "TESTNET" | "LIVE">("ALL");
   const [selectedBotId, setSelectedBotId] = useState<string>("");
 
@@ -176,7 +205,7 @@ function AppShell() {
       } else if (page === "tutorials") {
         const depCfg = await api.depositConfig();
         setDepositConfig(depCfg);
-      } else if (page === "security") {
+      } else if (page === "security" || page === "admin") {
         const pol = await api.policies();
         setPolicies(pol);
       }
@@ -287,6 +316,9 @@ function AppShell() {
 
   const navItems: { id: PageKey; label: string; icon: React.ReactNode; badge?: string }[] = [
     { id: "overview", label: t("navOverview"), icon: <LayoutDashboard className="w-4 h-4" /> },
+    ...(user.role === "admin"
+      ? [{ id: "admin" as PageKey, label: "站长管控台", icon: <Crown className="w-4 h-4 text-amber-400" />, badge: "OPS" }]
+      : []),
     { id: "strategy", label: t("navStrategyHub"), icon: <Sparkles className="w-4 h-4" /> },
     { id: "monitor", label: t("navMonitor"), icon: <Activity className="w-4 h-4" /> },
     { id: "backtest", label: t("navBacktestAi"), icon: <Brain className="w-4 h-4" />, badge: "AI" },
@@ -599,6 +631,21 @@ function AppShell() {
             <TutorialPage
               depositConfig={depositConfig}
               onNavigate={(p) => setPage(p)}
+              onToast={showToast}
+            />
+          )}
+
+          {page === "admin" && (
+            <AdminConsolePage
+              user={user}
+              initialTab={adminTab}
+              policies={policies}
+              aiRegime={aiRegime}
+              onTabChange={(nextTab) => {
+                setAdminTab(nextTab);
+                window.history.replaceState(null, "", `/admin?tab=${nextTab}`);
+              }}
+              onRefresh={refreshData}
               onToast={showToast}
             />
           )}

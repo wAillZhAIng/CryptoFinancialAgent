@@ -80,6 +80,7 @@ class Settings(BaseSettings):
     # === Production Hardening ===
     cors_allow_origins: str = "*"  # Comma-separated origins in prod e.g. https://app.example.com
     worker_concurrency: int = 10
+    ops_readonly_token: str = ""  # Optional token for AI-Revenue-Factory summary
 
     @property
     def cors_origins_list(self) -> list[str]:
