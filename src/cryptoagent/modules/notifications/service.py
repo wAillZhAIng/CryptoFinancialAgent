@@ -28,7 +28,7 @@ async def send_telegram_message(*, bot_token: str, chat_id: str, text: str) -> b
         return False
     url = f"https://api.telegram.org/bot{bot_token.strip()}/sendMessage"
     try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
             resp = await client.post(url, json={"chat_id": chat_id.strip(), "text": text})
             resp.raise_for_status()
             return True

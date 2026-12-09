@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -38,7 +39,9 @@ from cryptoagent.modules.billing.subscriptions import (
 )
 from cryptoagent.modules.billing.trial_balance import compute_trial_balance
 from cryptoagent.modules.deposits.immutable_payment import (
+    IMMUTABLE_QR_SHA256,
     PaymentTamperError,
+    get_verified_qr_png_bytes,
     verify_payment_integrity,
 )
 from cryptoagent.modules.deposits.service import (
@@ -66,7 +69,10 @@ class CreateDepositOrderReq(BaseModel):
 
 
 class DepositAppealReq(BaseModel):
-    tx_hash: str = Field(min_length=10, max_length=128)
+    tx_hash: str = Field(min_length=10, max_length=128, pattern=r"^[A-Za-z0-9_-]{10,128}$")
+
+
+_TELEGRAM_CHAT_ID_RE = re.compile(r"^-?\d{5,20}$")
 
 
 class NotificationSettingsReq(BaseModel):
@@ -121,17 +127,47 @@ async def get_deposit_config(
     integrity = verify_payment_integrity(s, raise_on_error=False)
     return {
         "tron_network": s.tron_network,
+        "sandbox_mode": s.is_sandbox_mode,
         "receiver_address": s.tron_receiver_address,
+        "immutable_receiver_address": integrity.immutable_receiver_address,
         "contract_address": s.active_tron_usdt_contract,
+        "qr_image_url": "/api/v1/deposits/qr.png",
+        "qr_verified": integrity.qr_verified,
+        "qr_sha256_expected": integrity.qr_sha256_expected,
         "ttl_minutes": s.deposit_order_ttl_minutes,
         "public_egress_ip": s.public_egress_ip,
-        "simulate_allowed": s.app_env != "production",
+        "simulate_allowed": (
+            s.app_env != "production" and s.tron_network.strip().lower() != "mainnet"
+        ),
         "support_telegram_handle": integrity.support_telegram_handle,
         "support_telegram_url": integrity.support_telegram_url,
         "integrity_ok": integrity.ok,
         "receiver_pinned": integrity.receiver_pinned,
+        "env_override_detected": integrity.env_override_detected,
         "integrity_warnings": integrity.warnings,
     }
+
+
+@router.get("/deposits/qr.png")
+async def get_verified_deposit_qr_png(
+    container: AppContainer = Depends(get_container),
+) -> Response:
+    """Serve the pure, logo-free TRC-20 QR PNG ONLY after real-time SHA-256 verification."""
+    try:
+        png_bytes = get_verified_qr_png_bytes(container.settings)
+    except PaymentTamperError as err:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": err.code, "message": err.message},
+        ) from err
+    return Response(
+        content=png_bytes,
+        media_type="image/png",
+        headers={
+            "Cache-Control": "no-store, max-age=0",
+            "X-QR-SHA256": IMMUTABLE_QR_SHA256,
+        },
+    )
 
 
 @router.post("/deposits/orders", status_code=201)
@@ -178,9 +214,13 @@ async def list_deposit_orders_route(
 async def appeal_deposit_order_route(
     order_id: uuid.UUID,
     body: DepositAppealReq,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    container: AppContainer = Depends(get_container),
 ) -> dict[str, Any]:
+    ip = get_client_ip(request) or str(user.id)
+    await container.rate_limiter.check(f"appeal:{user.id}:{ip}", max_requests=10, window_seconds=60)
     try:
         order = await submit_deposit_appeal(db, user=user, order_id=order_id, tx_hash=body.tx_hash)
     except DepositError as err:
@@ -193,10 +233,15 @@ async def appeal_deposit_order_route(
 
 @router.post("/deposits/poll")
 async def trigger_deposit_poll(
-    _user: User = Depends(get_current_user),
+    request: Request,
+    user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, Any]:
+    ip = get_client_ip(request) or str(user.id)
+    await container.rate_limiter.check(
+        f"dep_poll:{user.id}:{ip}", max_requests=6, window_seconds=60
+    )
     try:
         transfers = await fetch_trongrid_usdt_transfers(container.settings, session=db)
         summary = await process_trc20_transfers(
@@ -260,7 +305,18 @@ async def update_notification_settings(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    user.telegram_chat_id = (body.telegram_chat_id or "").strip() or None
+    clean_chat_id = (body.telegram_chat_id or "").strip() or None
+    if clean_chat_id is not None and not _TELEGRAM_CHAT_ID_RE.match(clean_chat_id):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "invalid_telegram_chat_id",
+                "message": (
+                    "Telegram chat_id must be a numeric ID (5-20 digits, optional leading -)"
+                ),
+            },
+        )
+    user.telegram_chat_id = clean_chat_id
     filtered = {k: bool(v) for k, v in body.alert_prefs.items() if k in DEFAULT_ALERT_PREFS}
     user.alert_prefs_json = {**DEFAULT_ALERT_PREFS, **filtered}
     await db.commit()
@@ -272,9 +328,12 @@ async def update_notification_settings(
 
 @router.post("/notifications/test")
 async def test_notification(
+    request: Request,
     user: User = Depends(get_current_user),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, Any]:
+    ip = get_client_ip(request) or str(user.id)
+    await container.rate_limiter.check(f"tg_test:{user.id}:{ip}", max_requests=5, window_seconds=60)
     sent = await send_telegram_message(
         bot_token=container.settings.telegram_bot_token,
         chat_id=user.telegram_chat_id or "",
@@ -436,23 +495,64 @@ async def admin_overview(
 
 @router.get("/admin/users/detail")
 async def admin_users_detail(
+    limit: int = 200,
+    offset: int = 0,
     _admin: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
-    users = list((await db.execute(select(User).order_by(User.created_at.desc()))).scalars().all())
-    credits = {
-        c.user_id: c for c in (await db.execute(select(CreditAccount))).scalars().all()
-    }
-    rebates = {
-        r.user_id: r for r in (await db.execute(select(RebateAccount))).scalars().all()
-    }
-    bot_counts_rows = (
-        await db.execute(
-            select(BotInstance.user_id, func.count())
-            .where(BotInstance.state.in_(["running", "reduce_only"]))
-            .group_by(BotInstance.user_id)
+    bounded_limit = min(max(limit, 1), 500)
+    bounded_offset = max(offset, 0)
+    users = list(
+        (
+            await db.execute(
+                select(User)
+                .order_by(User.created_at.desc())
+                .offset(bounded_offset)
+                .limit(bounded_limit)
+            )
         )
-    ).all()
+        .scalars()
+        .all()
+    )
+    user_ids = [u.id for u in users]
+    credits = (
+        {
+            c.user_id: c
+            for c in (
+                await db.execute(select(CreditAccount).where(CreditAccount.user_id.in_(user_ids)))
+            )
+            .scalars()
+            .all()
+        }
+        if user_ids
+        else {}
+    )
+    rebates = (
+        {
+            r.user_id: r
+            for r in (
+                await db.execute(select(RebateAccount).where(RebateAccount.user_id.in_(user_ids)))
+            )
+            .scalars()
+            .all()
+        }
+        if user_ids
+        else {}
+    )
+    bot_counts_rows = (
+        (
+            await db.execute(
+                select(BotInstance.user_id, func.count())
+                .where(
+                    BotInstance.user_id.in_(user_ids),
+                    BotInstance.state.in_(["running", "reduce_only"]),
+                )
+                .group_by(BotInstance.user_id)
+            )
+        ).all()
+        if user_ids
+        else []
+    )
     bot_counts = {uid: int(cnt) for uid, cnt in bot_counts_rows}
 
     result: list[dict[str, Any]] = []
@@ -601,10 +701,13 @@ async def admin_simulate_chain_tx(
     container: AppContainer = Depends(get_container),
 ) -> dict[str, Any]:
     s = container.settings
-    if s.app_env == "production":
+    if s.app_env == "production" or s.tron_network.strip().lower() == "mainnet":
         raise HTTPException(
             status_code=403,
-            detail={"code": "simulation_disabled", "message": "Disabled in production"},
+            detail={
+                "code": "simulation_disabled",
+                "message": "Simulated deposits are permanently disabled in production/mainnet",
+            },
         )
     contract = (
         "TFakeScamUsdtContract00000000000000"
@@ -724,7 +827,12 @@ async def create_support_ticket(
     request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    container: AppContainer = Depends(get_container),
 ) -> dict[str, Any]:
+    ip = get_client_ip(request) or str(user.id)
+    await container.rate_limiter.check(
+        f"ticket:{user.id}:{ip}", max_requests=10, window_seconds=300
+    )
     ticket = SupportTicket(
         user_id=user.id,
         category=body.category,

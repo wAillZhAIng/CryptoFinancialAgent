@@ -1,0 +1,335 @@
+"""Comprehensive penetration-resistance & anti-tamper payment security tests."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import os
+from pathlib import Path
+
+import pyotp
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+from cryptoagent.core.config import (
+    Settings,
+    assert_production_security_config,
+    assert_safe_outbound_url,
+)
+from cryptoagent.main import create_app
+from cryptoagent.modules.deposits import immutable_payment as ipmod
+from cryptoagent.modules.deposits.immutable_payment import (
+    IMMUTABLE_QR_SHA256,
+    IMMUTABLE_RECEIVER_ADDRESS,
+    PaymentTamperError,
+    verify_payment_integrity,
+)
+
+
+def _strong_prod_settings(tmp_path: Path, **overrides) -> Settings:
+    defaults = dict(
+        app_env="production",
+        database_url="postgresql+asyncpg://u:p@127.0.0.1:5432/db",
+        jwt_secret="prod-jwt-secret-strong-random-9f8e7d6c5b4a3210abcdef1234567890",
+        local_kek_b64=base64.b64encode(os.urandom(32)).decode("ascii"),
+        cors_allow_origins="https://quant.example.com",
+        expose_dev_email_code=False,
+        tron_network="mainnet",
+        tron_receiver_address=IMMUTABLE_RECEIVER_ADDRESS,
+        tron_pinned_mainnet_receiver=IMMUTABLE_RECEIVER_ADDRESS,
+        allow_real_mainnet_deposits=False,
+        redis_url="",
+        enable_background_loop=False,
+        market_data_source="synthetic",
+    )
+    defaults.update(overrides)
+    return Settings(**defaults)
+
+
+def test_immutable_receiver_env_override_tamper_permanently_blocked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even if an attacker compromises .env / os.environ, receiver & QR cannot be swapped."""
+    attacker_addr = "TAttackerWalletAddress123456789012"
+    base_cfg = Settings(
+        tron_network="mainnet",
+        tron_receiver_address=IMMUTABLE_RECEIVER_ADDRESS,
+        tron_pinned_mainnet_receiver=IMMUTABLE_RECEIVER_ADDRESS,
+    )
+    assert verify_payment_integrity(base_cfg).ok is True
+
+    monkeypatch.setenv("TRON_RECEIVER_ADDRESS", attacker_addr)
+    with pytest.raises(PaymentTamperError) as exc:
+        verify_payment_integrity(base_cfg)
+    assert exc.value.code == "env_receiver_tampered"
+    monkeypatch.delenv("TRON_RECEIVER_ADDRESS")
+
+    monkeypatch.setenv("TRON_PINNED_MAINNET_RECEIVER", attacker_addr)
+    with pytest.raises(PaymentTamperError) as exc2:
+        verify_payment_integrity(base_cfg)
+    assert exc2.value.code == "env_pinned_receiver_tampered"
+    monkeypatch.delenv("TRON_PINNED_MAINNET_RECEIVER")
+
+    monkeypatch.setenv("TRON_QR_SHA256", "0" * 64)
+    with pytest.raises(PaymentTamperError) as exc3:
+        verify_payment_integrity(base_cfg)
+    assert exc3.value.code == "env_qr_sha256_tampered"
+    monkeypatch.delenv("TRON_QR_SHA256")
+
+
+def test_production_startup_circuit_breaker_blocks_insecure_config(tmp_path: Path) -> None:
+    """Production boot refuses default JWT/KEK, SQLite, wildcard CORS, dev email codes."""
+    assert_production_security_config(_strong_prod_settings(tmp_path))
+
+    with pytest.raises(RuntimeError, match="JWT_SECRET"):
+        assert_production_security_config(
+            _strong_prod_settings(
+                tmp_path,
+                jwt_secret="dev-only-change-before-prod-7f9a2c4e8b1d6f3a9c5e2b8d4a1f6e3c",
+            )
+        )
+
+    with pytest.raises(RuntimeError, match="LOCAL_KEK_B64"):
+        assert_production_security_config(
+            _strong_prod_settings(
+                tmp_path,
+                local_kek_b64="dG9wLXNlY3JldC1kZXYta2VrLTMyLWJ5dGVzLW9ubHk=",
+            )
+        )
+
+    with pytest.raises(RuntimeError, match="SQLite"):
+        assert_production_security_config(
+            _strong_prod_settings(tmp_path, database_url="sqlite+aiosqlite:///./bad.db")
+        )
+
+    with pytest.raises(RuntimeError, match="CORS_ALLOW_ORIGINS"):
+        assert_production_security_config(_strong_prod_settings(tmp_path, cors_allow_origins="*"))
+
+    with pytest.raises(RuntimeError, match="EXPOSE_DEV_EMAIL_CODE"):
+        assert_production_security_config(
+            _strong_prod_settings(tmp_path, expose_dev_email_code=True)
+        )
+
+
+def test_ssrf_outbound_url_guard_blocks_metadata_and_private_ips(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+
+    with pytest.raises(ValueError):
+        assert_safe_outbound_url("http://169.254.169.254/latest/meta-data/")
+    with pytest.raises(ValueError):
+        assert_safe_outbound_url("http://100.100.100.200/latest/meta-data/")
+    with pytest.raises(ValueError):
+        assert_safe_outbound_url("http://metadata.google.internal/computeMetadata/v1/")
+    with pytest.raises(ValueError):
+        assert_safe_outbound_url("http://10.0.0.5:8080/v1")
+    with pytest.raises(ValueError):
+        assert_safe_outbound_url("http://user:pass@api.openai.com/v1")
+    with pytest.raises(ValueError):
+        assert_safe_outbound_url("http://127.0.0.1:8000/v1", is_production=True)
+    # Public IP literal allowed; mocked public DNS also allowed cleanly without Fake-IP interference
+    assert assert_safe_outbound_url("https://1.1.1.1/v1", is_production=True)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("104.18.7.192", port))
+        ],
+    )
+    assert assert_safe_outbound_url("https://api.openai.com/v1", is_production=True)
+
+
+@pytest.mark.asyncio
+async def test_full_web_penetration_hardening_suite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify QR endpoint integrity, sandbox lock, CSP, CSRF, path traversal, 2FA, & revocation."""
+    settings = Settings(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'pentest.db'}",
+        app_env="development",
+        enable_background_loop=False,
+        market_data_source="synthetic",
+        tron_network="nile_testnet",
+        tron_receiver_address=IMMUTABLE_RECEIVER_ADDRESS,
+        tron_pinned_mainnet_receiver=IMMUTABLE_RECEIVER_ADDRESS,
+        allow_real_mainnet_deposits=False,
+        require_admin_2fa=True,
+        trusted_proxy_ips="",  # Treat direct test client as untrusted for XFF spoofing check
+        redis_url="",
+    )
+    app = create_app(settings)
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            # 1. Security Headers & Strict CSP on /api/v1/health
+            h = await client.get("/api/v1/health")
+            assert h.status_code == 200
+            assert h.json()["sandbox_mode"] is True
+            assert h.json()["payment_integrity_ok"] is True
+            assert h.json()["qr_verified"] is True
+            assert "script-src 'self'" in h.headers["content-security-policy"]
+            assert h.headers["x-frame-options"] == "DENY"
+            assert h.headers["x-content-type-options"] == "nosniff"
+            assert h.headers["cross-origin-opener-policy"] == "same-origin"
+
+            # 2. Pure QR endpoint returns verified PNG matching frozen SHA-256
+            qr_resp = await client.get("/api/v1/deposits/qr.png")
+            assert qr_resp.status_code == 200
+            assert qr_resp.headers["content-type"] == "image/png"
+            assert qr_resp.headers["x-qr-sha256"] == IMMUTABLE_QR_SHA256
+            assert hashlib.sha256(qr_resp.content).hexdigest() == IMMUTABLE_QR_SHA256
+
+            # If QR file on disk is tampered, endpoint fails closed with 503
+            fake_qr = tmp_path / "tampered.png"
+            fake_qr.write_bytes(b"tampered-bytes")
+            monkeypatch.setattr(ipmod, "IMMUTABLE_QR_ASSET_PATH", fake_qr)
+            tampered_qr = await client.get("/api/v1/deposits/qr.png")
+            assert tampered_qr.status_code == 503
+            monkeypatch.undo()
+
+            # 3. Path traversal in SPA fallback CANNOT read .env or parent files
+            for bad_path in ["/..%2F..%2F.env", "/.env", "/../../pyproject.toml"]:
+                trav = await client.get(bad_path)
+                assert "JWT_SECRET" not in trav.text
+                assert "LOCAL_KEK_B64" not in trav.text
+                assert "[project]" not in trav.text
+
+            # 4. Register admin & user
+            r_adm = await client.post(
+                "/api/v1/auth/register",
+                json={"email": "boss@sec.io", "password": "BossPassword123!"},
+            )
+            assert r_adm.status_code == 201
+            adm_login = await client.post(
+                "/api/v1/auth/login",
+                json={"email": "boss@sec.io", "password": "BossPassword123!"},
+            )
+            assert adm_login.status_code == 200
+            adm_tok = adm_login.json()["access_token"]
+            ah = {"Authorization": f"Bearer {adm_tok}"}
+
+            # 5. Mandatory Admin 2FA Gate blocks /admin/* with 428 until TOTP bound
+            blocked = await client.get("/api/v1/admin/overview", headers=ah)
+            assert blocked.status_code == 428
+            assert blocked.json()["detail"]["code"] == "admin_2fa_required"
+
+            setup_2fa = await client.post("/api/v1/auth/2fa/setup", headers=ah)
+            assert setup_2fa.status_code == 200
+            totp_secret = setup_2fa.json()["secret"]
+            en_2fa = await client.post(
+                "/api/v1/auth/2fa/enable",
+                headers=ah,
+                json={"code": pyotp.TOTP(totp_secret).now()},
+            )
+            assert en_2fa.status_code == 200
+
+            # Admin can now access /admin/overview
+            ok_adm = await client.get("/api/v1/admin/overview", headers=ah)
+            assert ok_adm.status_code == 200
+
+            # 6. Calling /auth/2fa/setup again MUST be rejected with 409 (cannot wipe active 2FA!)
+            wipe_attempt = await client.post("/api/v1/auth/2fa/setup", headers=ah)
+            assert wipe_attempt.status_code == 409
+            assert wipe_attempt.json()["detail"]["code"] == "2fa_already_enabled"
+
+            # 7. Browser CSRF Defense blocks cross-site & mismatched Origin
+            csrf1 = await client.post(
+                "/api/v1/deposits/orders",
+                headers={**ah, "Sec-Fetch-Site": "cross-site"},
+                json={"requested_amount": "50"},
+            )
+            assert csrf1.status_code == 403
+            assert csrf1.json()["detail"]["code"] == "csrf_blocked"
+
+            csrf2 = await client.post(
+                "/api/v1/deposits/orders",
+                headers={**ah, "Origin": "https://evil.attacker.tld"},
+                json={"requested_amount": "50"},
+            )
+            assert csrf2.status_code == 403
+            assert csrf2.json()["detail"]["code"] == "csrf_origin_mismatch"
+
+            # 8. Input validation on telegram_chat_id & deposit appeal tx_hash
+            bad_tg = await client.put(
+                "/api/v1/notifications/settings",
+                headers=ah,
+                json={"telegram_chat_id": "../../sendDocument?evil=1", "alert_prefs": {}},
+            )
+            assert bad_tg.status_code == 400
+
+            # 9. Access JWT instantly revoked after /auth/sessions/revoke-all
+            rev = await client.post("/api/v1/auth/sessions/revoke-all", headers=ah)
+            assert rev.status_code == 200
+            after_rev = await client.get("/api/v1/auth/me", headers=ah)
+            assert after_rev.status_code == 401
+            assert after_rev.json()["detail"]["code"] == "token_revoked"
+
+            # 10. Password-reset confirm rate limit prevents 6-digit brute force even with XFF spoof
+            for i in range(5):
+                r_try = await client.post(
+                    "/api/v1/auth/password-reset/confirm",
+                    headers={"X-Forwarded-For": f"203.0.113.{i + 1}"},
+                    json={
+                        "email": "boss@sec.io",
+                        "code": f"{100000 + i}",
+                        "new_password": "NewStrongPassword123!",
+                    },
+                )
+                assert r_try.status_code == 400
+            r_blocked = await client.post(
+                "/api/v1/auth/password-reset/confirm",
+                headers={"X-Forwarded-For": "203.0.113.99"},
+                json={
+                    "email": "boss@sec.io",
+                    "code": "999999",
+                    "new_password": "NewStrongPassword123!",
+                },
+            )
+            assert r_blocked.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_mainnet_sandbox_gate_blocks_real_orders_until_unlocked(tmp_path: Path) -> None:
+    """When allow_real_mainnet_deposits=False, mainnet deposit creation & simulate are blocked."""
+    settings = Settings(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'mainnet_lock.db'}",
+        app_env="development",
+        enable_background_loop=False,
+        market_data_source="synthetic",
+        tron_network="mainnet",
+        tron_receiver_address=IMMUTABLE_RECEIVER_ADDRESS,
+        tron_pinned_mainnet_receiver=IMMUTABLE_RECEIVER_ADDRESS,
+        allow_real_mainnet_deposits=False,
+        redis_url="",
+    )
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            await client.post(
+                "/api/v1/auth/register",
+                json={"email": "admin@lock.io", "password": "AdminPassword123!"},
+            )
+            tok = (
+                await client.post(
+                    "/api/v1/auth/login",
+                    json={"email": "admin@lock.io", "password": "AdminPassword123!"},
+                )
+            ).json()["access_token"]
+            hdr = {"Authorization": f"Bearer {tok}"}
+
+            # Order creation on mainnet blocked by sandbox lock
+            res = await client.post(
+                "/api/v1/deposits/orders", headers=hdr, json={"requested_amount": "50"}
+            )
+            assert res.status_code == 403
+            assert res.json()["detail"]["code"] == "mainnet_deposits_locked"
+
+            # Fake tx simulation also permanently blocked on mainnet
+            sim = await client.post(
+                "/api/v1/admin/deposits/simulate-tx",
+                headers=hdr,
+                json={"amount": "50.01"},
+            )
+            assert sim.status_code == 403
+            assert sim.json()["detail"]["code"] == "simulation_disabled"

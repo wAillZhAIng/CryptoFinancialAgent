@@ -377,13 +377,22 @@ async def test_trc20_timestamp_guard_paper_persistence_tpsl_grid_dca_sessions_ti
             assert tp_tick.json()["executed"] is True
             assert tp_tick.json()["reason"].startswith("tp_triggered")
 
-            # Active Sessions list + Revoke All
+            # Active Sessions list + Revoke All (immediately revokes existing access JWT too!)
             sessions = (await client.get("/api/v1/auth/sessions", headers=uh)).json()
             assert len(sessions) >= 1
             rev = (await client.post("/api/v1/auth/sessions/revoke-all", headers=uh)).json()
             assert rev["revoked_count"] >= 1
+            revoked_check = await client.get("/api/v1/auth/sessions", headers=uh)
+            assert revoked_check.status_code == 401
+            # Re-login to get a fresh post-revocation token; prior sessions are gone (only 1 new)
+            relogin = await client.post(
+                "/api/v1/auth/login",
+                json={"email": "trader@hardening.io", "password": "StrongPass123!"},
+            )
+            assert relogin.status_code == 200
+            uh = {"Authorization": f"Bearer {relogin.json()['access_token']}"}
             sessions_after = (await client.get("/api/v1/auth/sessions", headers=uh)).json()
-            assert len(sessions_after) == 0
+            assert len(sessions_after) == 1
 
             # Support Ticket user create -> admin reply -> user sees resolved reply
             tk = (

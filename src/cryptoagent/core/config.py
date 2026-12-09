@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import socket
 from functools import lru_cache
+from urllib.parse import urlparse
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_DEFAULT_DEV_JWT_SECRET = "dev-only-change-before-prod-7f9a2c4e8b1d6f3a9c5e2b8d4a1f6e3c"
+_DEFAULT_DEV_KEK_B64 = "dG9wLXNlY3JldC1kZXYta2VrLTMyLWJ5dGVzLW9ubHk="
+_OFFICIAL_RECEIVER_ADDRESS = "TCihW3uprzSDbvcxj3UvhYuDa1rVsCVFTe"
 
 
 class Settings(BaseSettings):
@@ -54,8 +61,9 @@ class Settings(BaseSettings):
 
     # === P0/P1: USDT TRC-20 Single-Wallet Auto-Deposit (Testnet / Mainnet switchable) ===
     tron_network: str = "nile_testnet"  # "nile_testnet" | "mainnet"
-    tron_receiver_address: str = "T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb"
-    tron_pinned_mainnet_receiver: str = ""
+    tron_receiver_address: str = _OFFICIAL_RECEIVER_ADDRESS
+    tron_pinned_mainnet_receiver: str = _OFFICIAL_RECEIVER_ADDRESS
+    allow_real_mainnet_deposits: bool = False  # Sandbox lock: must be explicitly true for mainnet
     tron_qr_image_path: str = ""
     tron_qr_sha256: str = ""
     tron_grid_api_key: str = ""
@@ -79,6 +87,8 @@ class Settings(BaseSettings):
 
     # === Production Hardening ===
     cors_allow_origins: str = "*"  # Comma-separated origins in prod e.g. https://app.example.com
+    trusted_proxy_ips: str = "127.0.0.1,::1,172.16.0.0/12,10.0.0.0/8"
+    require_admin_2fa: bool = False  # Always enforced when app_env == "production"
     worker_concurrency: int = 10
     ops_readonly_token: str = ""  # Optional token for AI-Revenue-Factory summary
 
@@ -88,6 +98,32 @@ class Settings(BaseSettings):
         if not raw or raw == "*":
             return ["*"]
         return [o.strip() for o in raw.split(",") if o.strip()]
+
+    @property
+    def trusted_proxy_networks(
+        self,
+    ) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+        nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+        for item in self.trusted_proxy_ips.split(","):
+            token = item.strip()
+            if not token:
+                continue
+            try:
+                nets.append(ipaddress.ip_network(token, strict=False))
+            except ValueError:
+                continue
+        return nets
+
+    @property
+    def is_admin_2fa_enforced(self) -> bool:
+        return self.require_admin_2fa or self.app_env.strip().lower() == "production"
+
+    @property
+    def is_sandbox_mode(self) -> bool:
+        return (
+            self.tron_network.strip().lower() != "mainnet"
+            or not self.allow_real_mainnet_deposits
+        )
 
     @field_validator("jwt_secret")
     @classmethod
@@ -131,3 +167,96 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
+
+
+def assert_production_security_config(cfg: Settings) -> None:
+    """Fail-closed startup circuit breaker for production deployments."""
+    from cryptoagent.modules.deposits.immutable_payment import verify_payment_integrity
+
+    if cfg.app_env.strip().lower() != "production":
+        return
+
+    if cfg.jwt_secret == _DEFAULT_DEV_JWT_SECRET or "CHANGE_ME" in cfg.jwt_secret.upper():
+        raise RuntimeError(
+            "FATAL: Refusing to start in production with default or placeholder JWT_SECRET"
+        )
+    if cfg.local_kek_b64 == _DEFAULT_DEV_KEK_B64 or "CHANGE_ME" in cfg.local_kek_b64.upper():
+        raise RuntimeError(
+            "FATAL: Refusing to start in production with default or placeholder LOCAL_KEK_B64"
+        )
+    if cfg.database_url.strip().lower().startswith("sqlite"):
+        raise RuntimeError(
+            "FATAL: Refusing to start in production with SQLite; configure PostgreSQL DATABASE_URL"
+        )
+    if cfg.cors_origins_list == ["*"]:
+        raise RuntimeError(
+            "FATAL: Refusing to start in production with wildcard CORS_ALLOW_ORIGINS=*"
+        )
+    if cfg.expose_dev_email_code:
+        raise RuntimeError(
+            "FATAL: Refusing to start in production with EXPOSE_DEV_EMAIL_CODE=true"
+        )
+    verify_payment_integrity(cfg, raise_on_error=True)
+
+
+def _is_blocked_ip(raw_ip: str, *, allow_loopback: bool) -> bool:
+    try:
+        ip = ipaddress.ip_address(raw_ip)
+    except ValueError:
+        return True
+    if ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
+        return True
+    if ip.is_loopback:
+        return not allow_loopback
+    if ip.is_private:
+        return True
+    # Block CGNAT 100.64.0.0/10 (includes cloud metadata 100.100.100.200)
+    if isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.ip_network("100.64.0.0/10"):
+        return True
+    return False
+
+
+def assert_safe_outbound_url(raw_url: str, *, is_production: bool = False) -> str:
+    """SSRF guard for outbound HTTP endpoints (blocks metadata/private/internal targets)."""
+    url = raw_url.strip()
+    parsed = urlparse(url)
+    if parsed.username or parsed.password:
+        raise ValueError("Outbound URL must not embed credentials")
+    if is_production:
+        if parsed.scheme != "https":
+            raise ValueError("Production outbound URL must use https://")
+    elif parsed.scheme not in {"http", "https"}:
+        raise ValueError("Outbound URL must use http:// or https://")
+
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not hostname:
+        raise ValueError("Outbound URL missing hostname")
+    if hostname in {"metadata", "metadata.google.internal"} or hostname.endswith(".internal"):
+        raise ValueError(f"Blocked internal/metadata host: {hostname}")
+
+    allow_loopback = not is_production
+    try:
+        ipaddress.ip_address(hostname)
+        if _is_blocked_ip(hostname, allow_loopback=allow_loopback):
+            raise ValueError(f"Blocked protected IP target: {hostname}")
+        return url
+    except ValueError as err:
+        if "Blocked protected IP" in str(err):
+            raise
+
+    if is_production and (
+        hostname == "localhost" or hostname.endswith(".localhost") or hostname.endswith(".local")
+    ):
+        raise ValueError(f"Blocked local hostname in production: {hostname}")
+
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        infos = socket.getaddrinfo(hostname, port)
+        for info in infos:
+            resolved_ip = str(info[4][0])
+            if _is_blocked_ip(resolved_ip, allow_loopback=allow_loopback):
+                raise ValueError(f"SSRF blocked: {hostname} resolves to protected IP {resolved_ip}")
+    except socket.gaierror:
+        # Unresolvable host will fail cleanly at HTTP request layer without exposing private IPs
+        pass
+    return url

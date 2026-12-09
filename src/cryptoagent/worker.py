@@ -10,7 +10,7 @@ import asyncio
 import logging
 import signal
 
-from cryptoagent.core.config import get_settings
+from cryptoagent.core.config import assert_production_security_config, get_settings
 from cryptoagent.core.crypto_vault import EnvelopeVault, LocalEnvelopeKeyProvider
 from cryptoagent.core.database import (
     build_engine,
@@ -20,6 +20,7 @@ from cryptoagent.core.database import (
 )
 from cryptoagent.core.logging import setup_logging
 from cryptoagent.core.rate_limit import RateLimiter
+from cryptoagent.modules.deposits.immutable_payment import verify_payment_integrity
 from cryptoagent.modules.exchange.cex_ccxt import CcxtCexAdapter
 from cryptoagent.modules.exchange.paper import PaperExchangeAdapter
 from cryptoagent.modules.execution.engine import ExecutionEngine
@@ -31,6 +32,8 @@ logger = logging.getLogger(__name__)
 async def run_worker() -> None:
     setup_logging()
     cfg = get_settings().model_copy(update={"enable_background_loop": True})
+    assert_production_security_config(cfg)
+    verify_payment_integrity(cfg, raise_on_error=True)
 
     engine = build_engine(cfg.database_url)
     session_factory = build_sessionmaker(engine)

@@ -51,6 +51,7 @@ export interface ExchangeAccount {
 
 export const SUPPORT_TELEGRAM_HANDLE = "nblol";
 export const SUPPORT_TELEGRAM_URL = "https://t.me/nblol";
+export const IMMUTABLE_RECEIVER_ADDRESS = "TCihW3uprzSDbvcxj3UvhYuDa1rVsCVFTe";
 
 export interface CreditAccount {
   user_id: string;
@@ -249,8 +250,13 @@ export interface AiReviewReport {
 
 export interface DepositConfig {
   tron_network: "nile_testnet" | "mainnet" | string;
+  sandbox_mode?: boolean;
   receiver_address: string;
+  immutable_receiver_address?: string;
   contract_address: string;
+  qr_image_url?: string;
+  qr_verified?: boolean | null;
+  qr_sha256_expected?: string;
   ttl_minutes: number;
   public_egress_ip: string;
   simulate_allowed: boolean;
@@ -258,6 +264,7 @@ export interface DepositConfig {
   support_telegram_url?: string;
   integrity_ok?: boolean;
   receiver_pinned?: boolean;
+  env_override_detected?: boolean;
   integrity_warnings?: string[];
 }
 

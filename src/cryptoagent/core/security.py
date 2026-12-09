@@ -42,6 +42,7 @@ def create_access_token(
         "role": role,
         "typ": "access",
         "iat": int(now.timestamp()),
+        "iat_us": int(now.timestamp() * 1_000_000),
         "exp": int(exp.timestamp()),
     }
     return jwt.encode(payload, settings.jwt_secret, algorithm="HS256")

@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 
-from cryptoagent.core.config import Settings
+from cryptoagent.core.config import Settings, assert_safe_outbound_url
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +21,7 @@ class OpenAICompatClient:
         self._base_url = settings.llm_base_url.rstrip("/")
         self._model = settings.llm_model
         self._timeout = settings.llm_timeout_seconds
+        self._is_production = settings.app_env.strip().lower() == "production"
 
     @property
     def is_configured(self) -> bool:
@@ -52,9 +53,12 @@ class OpenAICompatClient:
             "Content-Type": "application/json",
         }
         try:
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
+            safe_url = assert_safe_outbound_url(
+                f"{self._base_url}/chat/completions", is_production=self._is_production
+            )
+            async with httpx.AsyncClient(timeout=self._timeout, follow_redirects=False) as client:
                 resp = await client.post(
-                    f"{self._base_url}/chat/completions",
+                    safe_url,
                     headers=headers,
                     json=payload,
                 )

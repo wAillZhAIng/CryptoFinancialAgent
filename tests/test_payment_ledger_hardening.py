@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -32,6 +31,9 @@ from cryptoagent.modules.billing.service import (
 )
 from cryptoagent.modules.billing.trial_balance import compute_trial_balance
 from cryptoagent.modules.deposits.immutable_payment import (
+    IMMUTABLE_QR_ASSET_PATH,
+    IMMUTABLE_QR_SHA256,
+    IMMUTABLE_RECEIVER_ADDRESS,
     OFFICIAL_MAINNET_USDT_CONTRACT,
     PaymentTamperError,
     verify_payment_integrity,
@@ -52,30 +54,26 @@ async def _register_login(client: AsyncClient, email: str, password: str = "Pass
 
 
 def test_immutable_payment_integrity_and_qr_tamper_guard(tmp_path: Path) -> None:
-    """Verify mainnet contract freeze, placeholder block, receiver pin, and QR SHA-256 guard."""
-    valid_mainnet_addr = "TNPeeaaFB7K9cmo4uQpcU32zGK8G1NYqeL"
+    """Verify hardcoded mainnet receiver, USDT contract freeze, and pure QR SHA-256 guard."""
+    valid_mainnet_addr = IMMUTABLE_RECEIVER_ADDRESS
     other_mainnet_addr = "TQ3LuhbhZ3fL2J4jP8kQ9wN7mR6tS5vXyZ"
 
-    # 1. Valid mainnet with pinned receiver + verified QR PNG
-    qr_file = tmp_path / "usdt_trc20_qr.png"
-    qr_bytes = b"fake-png-bytes-for-sha256-integrity-check"
-    qr_file.write_bytes(qr_bytes)
-    qr_sha = hashlib.sha256(qr_bytes).hexdigest()
-
+    # 1. Valid mainnet with immutable receiver + bundled pure logo-free QR PNG
     ok_settings = Settings(
         tron_network="mainnet",
         tron_receiver_address=valid_mainnet_addr,
         tron_pinned_mainnet_receiver=valid_mainnet_addr,
         tron_usdt_contract_mainnet=OFFICIAL_MAINNET_USDT_CONTRACT,
-        tron_qr_image_path=str(qr_file),
-        tron_qr_sha256=qr_sha,
+        tron_qr_sha256=IMMUTABLE_QR_SHA256,
     )
     report = verify_payment_integrity(ok_settings)
     assert report.ok is True
     assert report.receiver_pinned is True
     assert report.qr_verified is True
+    assert report.qr_sha256_actual == IMMUTABLE_QR_SHA256
     assert report.support_telegram_handle == "nblol"
     assert report.support_telegram_url == "https://t.me/nblol"
+    assert IMMUTABLE_QR_ASSET_PATH.is_file()
 
     # 2. Tampered mainnet USDT contract MUST fail closed
     bad_contract = Settings(
@@ -96,20 +94,21 @@ def test_immutable_payment_integrity_and_qr_tamper_guard(tmp_path: Path) -> None
         verify_payment_integrity(placeholder)
     assert exc_placeholder.value.code == "mainnet_receiver_placeholder"
 
-    # 4. Receiver override against pinned mainnet receiver MUST fail closed
+    # 4. Attacker attempting to swap BOTH receiver & pinned receiver MUST fail closed
     tampered_receiver = Settings(
         tron_network="mainnet",
         tron_receiver_address=other_mainnet_addr,
-        tron_pinned_mainnet_receiver=valid_mainnet_addr,
+        tron_pinned_mainnet_receiver=other_mainnet_addr,
     )
     with pytest.raises(PaymentTamperError) as exc_pin:
         verify_payment_integrity(tampered_receiver)
     assert exc_pin.value.code == "mainnet_receiver_tampered"
 
-    # 5. Tampered QR file on disk MUST fail closed
-    qr_file.write_bytes(b"attacker-replaced-qr-image")
+    # 5. Tampered QR file on disk MUST fail closed against frozen SHA-256
+    fake_qr_file = tmp_path / "tampered_qr.png"
+    fake_qr_file.write_bytes(b"attacker-replaced-qr-image")
     with pytest.raises(PaymentTamperError) as exc_qr:
-        verify_payment_integrity(ok_settings)
+        verify_payment_integrity(ok_settings, qr_file_path=fake_qr_file)
     assert exc_qr.value.code == "payment_qr_tampered"
 
 

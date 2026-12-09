@@ -34,6 +34,10 @@ async def bind_key(
     db: AsyncSession = Depends(get_db),
     container: AppContainer = Depends(get_container),
 ) -> ExchangeAccountResponse:
+    ip = get_client_ip(request) or str(user.id)
+    await container.rate_limiter.check(
+        f"key_bind:{user.id}:{ip}", max_requests=10, window_seconds=60
+    )
     adapter = (
         container.cex_adapter if body.adapter_mode == "ccxt" else container.paper_adapter
     )

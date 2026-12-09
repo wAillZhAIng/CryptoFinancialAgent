@@ -92,7 +92,11 @@ async def login(
     container: AppContainer = Depends(get_container),
 ) -> AuthTokenResponse:
     ip = get_client_ip(request) or "unknown"
+    norm_email = body.email.strip().lower()
     await container.rate_limiter.check(f"login:{ip}", max_requests=30, window_seconds=60)
+    await container.rate_limiter.check(
+        f"login_email:{norm_email}", max_requests=15, window_seconds=60
+    )
     try:
         user, tokens = await login_user(
             db,
@@ -136,14 +140,20 @@ async def confirm_password_reset_route(
     body: PasswordResetConfirmRequest,
     request: Request,
     db: AsyncSession = Depends(get_db),
+    container: AppContainer = Depends(get_container),
 ) -> dict[str, str]:
+    ip = get_client_ip(request) or "unknown"
+    norm_email = body.email.strip().lower()
+    await container.rate_limiter.check(
+        f"pwreset_confirm:{norm_email}:{ip}", max_requests=5, window_seconds=900
+    )
     try:
         await confirm_password_reset(
             db,
             email=body.email,
             code=body.code,
             new_password=body.new_password,
-            ip_addr=get_client_ip(request),
+            ip_addr=ip,
         )
     except AuthError as err:
         _raise_http(err)
@@ -152,10 +162,15 @@ async def confirm_password_reset_route(
 
 @router.post("/verify-email/request")
 async def request_verify_email(
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
+    ip = get_client_ip(request) or str(user.id)
+    await container.rate_limiter.check(
+        f"verify_req:{user.id}:{ip}", max_requests=5, window_seconds=300
+    )
     sent, dev_code = await issue_email_code(
         db, email=user.email, purpose="verify_email", settings=container.settings
     )
@@ -171,10 +186,15 @@ async def confirm_verify_email(
     request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    container: AppContainer = Depends(get_container),
 ) -> dict[str, bool]:
+    ip = get_client_ip(request) or str(user.id)
+    await container.rate_limiter.check(
+        f"verify_confirm:{user.id}:{ip}", max_requests=10, window_seconds=900
+    )
     try:
         await confirm_email_verification(
-            db, user=user, code=body.code, ip_addr=get_client_ip(request)
+            db, user=user, code=body.code, ip_addr=ip
         )
     except AuthError as err:
         _raise_http(err)
@@ -207,12 +227,14 @@ async def refresh(
     db: AsyncSession = Depends(get_db),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, str]:
+    ip = get_client_ip(request) or "unknown"
+    await container.rate_limiter.check(f"refresh:{ip}", max_requests=30, window_seconds=60)
     try:
         tokens = await rotate_refresh_token(
             db,
             raw_refresh_token=body.refresh_token,
             settings=container.settings,
-            ip_addr=get_client_ip(request),
+            ip_addr=ip,
             device_info=request.headers.get("user-agent"),
         )
     except AuthError as err:
@@ -293,11 +315,19 @@ async def revoke_all_sessions(
 
 @router.post("/2fa/setup", response_model=TwoFASetupResponse)
 async def twofa_setup(
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     container: AppContainer = Depends(get_container),
 ) -> TwoFASetupResponse:
-    secret, uri = await setup_2fa(db, user=user, vault=container.vault)
+    ip = get_client_ip(request) or str(user.id)
+    await container.rate_limiter.check(
+        f"2fa_setup:{user.id}:{ip}", max_requests=5, window_seconds=300
+    )
+    try:
+        secret, uri = await setup_2fa(db, user=user, vault=container.vault)
+    except AuthError as err:
+        _raise_http(err)
     return TwoFASetupResponse(secret=secret, otpauth_uri=uri)
 
 
@@ -309,13 +339,17 @@ async def twofa_enable(
     db: AsyncSession = Depends(get_db),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, bool]:
+    ip = get_client_ip(request) or str(user.id)
+    await container.rate_limiter.check(
+        f"2fa_enable:{user.id}:{ip}", max_requests=10, window_seconds=300
+    )
     try:
         await enable_2fa(
             db,
             user=user,
             code=body.code,
             vault=container.vault,
-            ip_addr=get_client_ip(request),
+            ip_addr=ip,
         )
     except AuthError as err:
         _raise_http(err)
@@ -324,8 +358,23 @@ async def twofa_enable(
 
 @router.get("/admin/users", response_model=list[UserResponse])
 async def admin_list_users(
+    limit: int = 200,
+    offset: int = 0,
     _admin: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ) -> list[UserResponse]:
-    users = list((await db.execute(select(User).order_by(User.created_at.desc()))).scalars().all())
+    bounded_limit = min(max(limit, 1), 500)
+    bounded_offset = max(offset, 0)
+    users = list(
+        (
+            await db.execute(
+                select(User)
+                .order_by(User.created_at.desc())
+                .offset(bounded_offset)
+                .limit(bounded_limit)
+            )
+        )
+        .scalars()
+        .all()
+    )
     return [UserResponse.model_validate(u) for u in users]

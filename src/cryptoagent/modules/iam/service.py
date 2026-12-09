@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from cryptoagent.core.config import Settings
@@ -162,6 +162,15 @@ async def login_user(
     normalized_email = email.strip().lower()
     user = await session.scalar(select(User).where(User.email == normalized_email))
     if user is None or not verify_password(password, user.password_hash):
+        await record_audit_log(
+            session,
+            user_id=user.id if user is not None else None,
+            action="login_failed",
+            resource=f"email:{normalized_email}",
+            ip_addr=ip_addr,
+            metadata={"reason": "invalid_credentials"},
+        )
+        await session.commit()
         raise AuthError("invalid_credentials", "Invalid email or password", status_code=401)
     if user.status != "active":
         raise AuthError("account_suspended", "User account is not active", status_code=403)
@@ -173,6 +182,15 @@ async def login_user(
             raise AuthError("2fa_misconfigured", "2FA secret missing", status_code=500)
         secret = vault.decrypt_text(user.totp_secret_enc)
         if not verify_totp_code(secret, totp_code):
+            await record_audit_log(
+                session,
+                user_id=user.id,
+                action="login_failed",
+                resource=f"user:{user.id}",
+                ip_addr=ip_addr,
+                metadata={"reason": "invalid_2fa_code"},
+            )
+            await session.commit()
             raise AuthError("invalid_2fa_code", "Invalid 2FA TOTP code", status_code=401)
 
     tokens = await _issue_token_pair(
@@ -243,6 +261,12 @@ async def setup_2fa(
     user: User,
     vault: EnvelopeVault,
 ) -> tuple[str, str]:
+    if user.is_2fa_enabled:
+        raise AuthError(
+            "2fa_already_enabled",
+            "2FA is already enabled and cannot be silently overwritten",
+            status_code=409,
+        )
     secret = generate_totp_secret()
     user.totp_secret_enc = vault.encrypt_text(secret)
     user.is_2fa_enabled = False
@@ -263,7 +287,14 @@ async def enable_2fa(
     secret = vault.decrypt_text(user.totp_secret_enc)
     if not verify_totp_code(secret, code):
         raise AuthError("invalid_2fa_code", "Invalid 2FA verification code", status_code=400)
+    now = datetime.now(UTC)
     user.is_2fa_enabled = True
+    # Revoke pre-2FA refresh tokens so older unauthenticated-2FA sessions cannot persist
+    await session.execute(
+        update(RefreshToken)
+        .where(RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
     await record_audit_log(
         session,
         user_id=user.id,

@@ -122,6 +122,14 @@ async def create_deposit_order(
     except PaymentTamperError as err:
         raise DepositError(err.code, err.message, status_code=503) from err
 
+    network = settings.tron_network.strip().lower()
+    if network == "mainnet" and not settings.allow_real_mainnet_deposits:
+        raise DepositError(
+            "mainnet_deposits_locked",
+            "Mainnet deposits are currently locked in sandbox mode",
+            status_code=403,
+        )
+
     base_amt = requested_amount.quantize(Decimal("0.01"))
     if base_amt < Decimal("1") or base_amt > Decimal("100000"):
         raise DepositError(
@@ -132,7 +140,6 @@ async def create_deposit_order(
 
     await expire_stale_deposit_orders(session)
     now = datetime.now(UTC)
-    network = settings.tron_network.strip().lower()
     receiver = settings.tron_receiver_address.strip()
     contract = settings.active_tron_usdt_contract
 
@@ -341,7 +348,7 @@ async def fetch_trongrid_usdt_transfers(
         if http_client is not None:
             await _run_pages(http_client)
         else:
-            async with httpx.AsyncClient(timeout=12.0) as client:
+            async with httpx.AsyncClient(timeout=12.0, follow_redirects=False) as client:
                 await _run_pages(client)
     except Exception as exc:
         logger.info("TronGrid poll skipped (%s): %s", settings.tron_network, type(exc).__name__)

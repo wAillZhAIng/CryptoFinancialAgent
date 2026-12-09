@@ -128,6 +128,16 @@ async def confirm_password_reset(
         raise AuthError("user_not_found", "User not found", status_code=404)
 
     record.used_at = now
+    # Invalidate any other outstanding reset codes for this email
+    await session.execute(
+        update(EmailVerificationCode)
+        .where(
+            EmailVerificationCode.email == norm_email,
+            EmailVerificationCode.purpose == "reset_password",
+            EmailVerificationCode.used_at.is_(None),
+        )
+        .values(used_at=now)
+    )
     user.password_hash = hash_password(new_password)
     # Revoke all existing refresh tokens on password reset
     await session.execute(

@@ -86,7 +86,12 @@ async def public_factory_summary(
             )
     elif s.app_env == "production":
         client_host = (request.client.host if request.client else "") or ""
-        if client_host not in {"127.0.0.1", "::1", "localhost"}:
+        has_proxy_hdr = bool(
+            request.headers.get("x-forwarded-for")
+            or request.headers.get("x-real-ip")
+            or request.headers.get("forwarded")
+        )
+        if client_host not in {"127.0.0.1", "::1", "localhost"} or has_proxy_hdr:
             raise HTTPException(
                 status_code=403,
                 detail={
