@@ -264,6 +264,13 @@ async def trigger_deposit_poll(
     }
 
 
+def _iso_utc(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    aware = dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+    return aware.astimezone(UTC).isoformat()
+
+
 def _serialize_deposit(order: DepositOrder) -> dict[str, Any]:
     return {
         "id": str(order.id),
@@ -276,9 +283,9 @@ def _serialize_deposit(order: DepositOrder) -> dict[str, Any]:
         "tx_hash": order.tx_hash,
         "from_address": order.from_address,
         "submitted_tx_hash": order.submitted_tx_hash,
-        "expires_at": order.expires_at.isoformat(),
-        "paid_at": order.paid_at.isoformat() if order.paid_at else None,
-        "created_at": order.created_at.isoformat(),
+        "expires_at": _iso_utc(order.expires_at) or "",
+        "paid_at": _iso_utc(order.paid_at),
+        "created_at": _iso_utc(order.created_at) or "",
     }
 
 

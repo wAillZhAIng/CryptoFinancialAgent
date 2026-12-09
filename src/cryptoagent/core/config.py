@@ -69,7 +69,7 @@ class Settings(BaseSettings):
     tron_grid_api_key: str = ""
     tron_usdt_contract_mainnet: str = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
     tron_usdt_contract_testnet: str = "TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf"
-    deposit_order_ttl_minutes: int = 30
+    deposit_order_ttl_minutes: int = 15
     deposit_poll_interval_seconds: float = 10.0
     public_egress_ip: str = ""
     support_telegram_handle: str = "nblol"

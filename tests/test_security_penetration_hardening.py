@@ -406,6 +406,26 @@ async def test_flexible_any_email_registration_no_verification(
             )
             assert no_reset.status_code in (404, 405)
 
+            # 5. Deposit order TTL defaults strictly to 15 minutes (900s) with UTC timestamps
+            user_hdr = {"Authorization": f"Bearer {user_login.json()['access_token']}"}
+            dep_cfg = (await client.get("/api/v1/deposits/config", headers=user_hdr)).json()
+            assert dep_cfg["ttl_minutes"] == 15
+            dep_ord = (
+                await client.post(
+                    "/api/v1/deposits/orders",
+                    headers=user_hdr,
+                    json={"requested_amount": "25"},
+                )
+            ).json()
+            assert dep_ord["expires_at"].endswith("+00:00")
+            assert dep_ord["created_at"].endswith("+00:00")
+            from datetime import datetime as _dt
+
+            ttl_sec = (
+                _dt.fromisoformat(dep_ord["expires_at"]) - _dt.fromisoformat(dep_ord["created_at"])
+            ).total_seconds()
+            assert 895 <= ttl_sec <= 905
+
 
 @pytest.mark.asyncio
 async def test_sole_stationmaster_member_ban_revokes_jwt_and_stops_running_bots(

@@ -35,6 +35,12 @@ function formatExactUsdt(raw: string | number): string {
   return `${intPart}.${decPart.padEnd(2, "0")}`;
 }
 
+function parseUtcMs(iso: string): number {
+  if (!iso) return 0;
+  const hasTz = /([zZ]|[+-]\d{2}:\d{2})$/.test(iso);
+  return new Date(hasTz ? iso : `${iso}Z`).getTime();
+}
+
 export function BillingVaultPage({
   creditAccount,
   ledger,
@@ -85,8 +91,10 @@ export function BillingVaultPage({
   }, []);
 
   const currentPending =
-    depositOrders.find((o) => o.id === activeDeposit?.id && o.status === "pending") ||
-    depositOrders.find((o) => o.status === "pending") ||
+    depositOrders.find(
+      (o) => o.id === activeDeposit?.id && o.status === "pending" && parseUtcMs(o.expires_at) > nowMs
+    ) ||
+    depositOrders.find((o) => o.status === "pending" && parseUtcMs(o.expires_at) > nowMs) ||
     null;
 
   const recentPaidActive = activeDeposit
@@ -220,21 +228,19 @@ export function BillingVaultPage({
   const filteredLedger = ledger.filter((e) => ledgerFilter === "ALL" || e.entry_type === ledgerFilter);
 
   const remainSec = currentPending
-    ? Math.max(0, Math.floor((new Date(currentPending.expires_at).getTime() - nowMs) / 1000))
+    ? Math.max(0, Math.floor((parseUtcMs(currentPending.expires_at) - nowMs) / 1000))
     : 0;
   const remainMm = String(Math.floor(remainSec / 60)).padStart(2, "0");
   const remainSs = String(remainSec % 60).padStart(2, "0");
 
   return (
     <div className="space-y-6">
-      {/* Row 1: USDT TRC-20 Self-Serve Auto Deposit (QR + Unique Decimal) */}
+      {/* Row 1: USDT TRC-20 Self-Serve Auto Deposit */}
       <div className="bg-[#111622] border border-indigo-500/35 rounded-2xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <QrCode className="w-4 h-4 text-emerald-400" />
-            <h2 className="text-sm font-bold text-slate-100">
-              USDT (TRC-20) 扫码自动充值燃料费（单地址唯一尾数匹配）
-            </h2>
+            <h2 className="text-sm font-bold text-slate-100">USDT (TRC-20) 扫码自动充值燃料费</h2>
             <span
               className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase border ${
                 depositConfig?.tron_network === "mainnet" && !depositConfig?.sandbox_mode
@@ -346,7 +352,7 @@ export function BillingVaultPage({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-slate-400">请务必精确转账以下金额（含小数尾数）：</span>
                       <span className="font-mono font-bold text-amber-300">
-                        剩余 {remainMm}:{remainSs}
+                        15分钟有效 · 剩余 {remainMm}:{remainSs}
                       </span>
                     </div>
 
