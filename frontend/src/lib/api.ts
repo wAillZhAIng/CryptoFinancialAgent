@@ -946,4 +946,14 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ new_password }),
     }),
+  adminSimulateChainTx: (amount: string) =>
+    apiRequest<{
+      tx_hash: string;
+      network: string;
+      matched_orders: number;
+      unmatched_logged: number;
+    }>("/admin/deposits/simulate-tx", {
+      method: "POST",
+      body: JSON.stringify({ amount }),
+    }),
 };

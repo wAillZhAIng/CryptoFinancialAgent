@@ -87,6 +87,8 @@ export function AdminConsolePage({
   const [banTarget, setBanTarget] = useState<AdminUserDetail | null>(null);
   const [banReason, setBanReason] = useState(PRESET_BAN_REASONS[0]);
   const [submittingBan, setSubmittingBan] = useState(false);
+  const [simAmount, setSimAmount] = useState("20.01");
+  const [simBusy, setSimBusy] = useState(false);
 
   // Policy edits
   const [policyDrafts, setPolicyDrafts] = useState<
@@ -354,6 +356,26 @@ export function AdminConsolePage({
     }
   }
 
+  async function handleSimulateSandboxDeposit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!simAmount.trim()) return;
+    setSimBusy(true);
+    try {
+      const res = await api.adminSimulateChainTx(simAmount.trim());
+      onToast(
+        res.matched_orders > 0
+          ? `沙箱链上模拟完成：已自动匹配订单并入账 +${simAmount.trim()} Credits (Tx: ${res.tx_hash.slice(0, 14)}...)`
+          : `沙箱链上模拟完成：未匹配订单，已转入异常进账池待人工补单`,
+        "ok"
+      );
+      await Promise.all([loadAll(), onRefresh()]);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "沙箱模拟到账失败", "err");
+    } finally {
+      setSimBusy(false);
+    }
+  }
+
   const tabs: { id: AdminTabKey; label: string; icon: React.ReactNode; badge?: number }[] = [
     { id: "finance", label: "经营与财务对账", icon: <Scale className="w-4 h-4" /> },
     {
@@ -393,6 +415,31 @@ export function AdminConsolePage({
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          {reconcile && reconcile.network !== "mainnet" && (
+            <form
+              onSubmit={handleSimulateSandboxDeposit}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-amber-500/10 border border-amber-400/35"
+              title="仅沙箱测试网可用；生产主网自动隐藏且服务端 403 永久禁用"
+            >
+              <span className="text-[11px] font-bold text-amber-300">沙箱模拟到账</span>
+              <input
+                type="number"
+                step="0.000001"
+                min="0.01"
+                value={simAmount}
+                onChange={(e) => setSimAmount(e.target.value)}
+                placeholder="精确U金额"
+                className="w-20 px-2 py-0.5 rounded-lg bg-[#0B0F1A] border border-amber-400/30 text-xs font-mono text-white"
+              />
+              <button
+                type="submit"
+                disabled={simBusy}
+                className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#0B0E14] text-xs font-extrabold cursor-pointer disabled:opacity-50"
+              >
+                {simBusy ? "..." : "模拟入账"}
+              </button>
+            </form>
+          )}
           <button
             onClick={handlePollDeposits}
             className="px-3 py-2 rounded-xl bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-400/30 text-indigo-200 text-xs font-semibold cursor-pointer"
