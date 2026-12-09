@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -74,3 +74,10 @@ async def create_all_tables(engine: AsyncEngine) -> None:
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        if engine.dialect.name == "sqlite":
+            cols_res = await conn.execute(text("PRAGMA table_info(users)"))
+            existing_cols = {str(r[1]) for r in cols_res.fetchall()}
+            if "ban_reason" not in existing_cols:
+                await conn.execute(text("ALTER TABLE users ADD COLUMN ban_reason VARCHAR(255)"))
+            if "banned_at" not in existing_cols:
+                await conn.execute(text("ALTER TABLE users ADD COLUMN banned_at DATETIME"))

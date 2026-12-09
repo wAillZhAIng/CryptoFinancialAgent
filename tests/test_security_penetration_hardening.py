@@ -421,3 +421,170 @@ async def test_flexible_any_email_registration_no_verification_and_admin_reset(
             )
             assert new_login.status_code == 200
 
+
+@pytest.mark.asyncio
+async def test_sole_stationmaster_member_ban_revokes_jwt_and_stops_running_bots(
+    tmp_path: Path,
+) -> None:
+    """Banning a violating member kicks active JWTs, force-stops bots, and preserves ledger."""
+    settings = Settings(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'member_ban.db'}",
+        app_env="development",
+        enable_background_loop=False,
+        market_data_source="synthetic",
+        admin_bootstrap_email="second-admin-attempt@box.io",
+        tron_network="nile_testnet",
+        tron_receiver_address=IMMUTABLE_RECEIVER_ADDRESS,
+        tron_pinned_mainnet_receiver=IMMUTABLE_RECEIVER_ADDRESS,
+        allow_real_mainnet_deposits=False,
+        redis_url="",
+    )
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            # 1. First user becomes the sole stationmaster
+            r1 = await client.post(
+                "/api/v1/auth/register",
+                json={"email": "stationmaster@box.io", "password": "OwnerPassword123!"},
+            )
+            assert r1.status_code == 201
+            assert r1.json()["role"] == "admin"
+            owner_id = r1.json()["id"]
+
+            # Even matching admin_bootstrap_email cannot create a second admin once 1 exists!
+            r2 = await client.post(
+                "/api/v1/auth/register",
+                json={"email": "second-admin-attempt@box.io", "password": "MemberPassword123!"},
+            )
+            assert r2.status_code == 201
+            assert r2.json()["role"] == "user"
+            abuser_id = r2.json()["id"]
+
+            owner_tok = (
+                await client.post(
+                    "/api/v1/auth/login",
+                    json={"email": "stationmaster@box.io", "password": "OwnerPassword123!"},
+                )
+            ).json()["access_token"]
+            owner_hdr = {"Authorization": f"Bearer {owner_tok}"}
+
+            abuser_login = (
+                await client.post(
+                    "/api/v1/auth/login",
+                    json={
+                        "email": "second-admin-attempt@box.io",
+                        "password": "MemberPassword123!",
+                    },
+                )
+            ).json()
+            abuser_hdr = {"Authorization": f"Bearer {abuser_login['access_token']}"}
+
+            # Top up abuser & start a running paper bot
+            await client.post(
+                "/api/v1/billing/admin/topup",
+                headers=owner_hdr,
+                json={"user_email": "second-admin-attempt@box.io", "amount": "88"},
+            )
+            key_res = await client.post(
+                "/api/v1/keys/bind",
+                headers=abuser_hdr,
+                json={
+                    "exchange": "binance",
+                    "api_key": "uid:9090:paper",
+                    "api_secret": "paper_secret_9090",
+                    "is_testnet": True,
+                    "adapter_mode": "paper",
+                },
+            )
+            assert key_res.status_code == 201
+            bot_res = await client.post(
+                "/api/v1/bots",
+                headers=abuser_hdr,
+                json={
+                    "exchange_account_id": key_res.json()["id"],
+                    "strategy_name": "simple_momentum",
+                    "symbol": "BTC/USDT",
+                    "market_type": "spot",
+                    "timeframe": "15m",
+                    "order_qty": "0.001",
+                    "max_order_notional_usd": "200",
+                },
+            )
+            assert bot_res.status_code == 201
+            bot_id = bot_res.json()["id"]
+            st_res = await client.post(f"/api/v1/bots/{bot_id}/start", headers=abuser_hdr)
+            assert st_res.status_code == 200
+            assert st_res.json()["state"] == "running"
+
+            # 2. Normal member cannot call ban endpoint; stationmaster cannot self-ban
+            forbid = await client.post(
+                f"/api/v1/admin/users/{owner_id}/status",
+                headers=abuser_hdr,
+                json={"status": "suspended", "ban_reason": "evil"},
+            )
+            assert forbid.status_code == 403
+
+            self_ban = await client.post(
+                f"/api/v1/admin/users/{owner_id}/status",
+                headers=owner_hdr,
+                json={"status": "suspended", "ban_reason": "oops"},
+            )
+            assert self_ban.status_code == 400
+
+            # 3. Stationmaster bans abuser -> stops running bot + revokes live JWT + records reason
+            ban = await client.post(
+                f"/api/v1/admin/users/{abuser_id}/status",
+                headers=owner_hdr,
+                json={"status": "suspended", "ban_reason": "高频异常脚本刷接口"},
+            )
+            assert ban.status_code == 200
+            assert ban.json()["status"] == "suspended"
+            assert ban.json()["ban_reason"] == "高频异常脚本刷接口"
+            assert ban.json()["stopped_bots"] == 1
+
+            # Abuser's live JWT and refresh token are both dead immediately
+            me_dead = await client.get("/api/v1/auth/me", headers=abuser_hdr)
+            assert me_dead.status_code in (401, 403)
+            ref_dead = await client.post(
+                "/api/v1/auth/refresh",
+                json={"refresh_token": abuser_login["refresh_token"]},
+            )
+            assert ref_dead.status_code in (401, 403)
+
+            # Login rejected with ban reason
+            relogin_dead = await client.post(
+                "/api/v1/auth/login",
+                json={
+                    "email": "second-admin-attempt@box.io",
+                    "password": "MemberPassword123!",
+                },
+            )
+            assert relogin_dead.status_code == 403
+            assert "高频异常脚本刷接口" in relogin_dead.json()["detail"]["message"]
+
+            # Bot state is stopped and ledger balance 88.00 preserved
+            users_detail = (
+                await client.get("/api/v1/admin/users/detail", headers=owner_hdr)
+            ).json()
+            target_detail = next(u for u in users_detail if u["id"] == abuser_id)
+            assert target_detail["active_bots"] == 0
+            assert target_detail["ban_reason"] == "高频异常脚本刷接口"
+            assert float(target_detail["available_credits"]) == 88.0
+
+            # 4. Unban restores login cleanly
+            unban = await client.post(
+                f"/api/v1/admin/users/{abuser_id}/status",
+                headers=owner_hdr,
+                json={"status": "active"},
+            )
+            assert unban.status_code == 200
+            relogin_ok = await client.post(
+                "/api/v1/auth/login",
+                json={
+                    "email": "second-admin-attempt@box.io",
+                    "password": "MemberPassword123!",
+                },
+            )
+            assert relogin_ok.status_code == 200
+
+

@@ -12,6 +12,7 @@ import {
   Send,
   Shield,
   Sparkles,
+  Users,
   Wallet,
   Zap,
 } from "lucide-react";
@@ -48,6 +49,7 @@ import { AuthPage } from "./pages/AuthPage";
 import { BacktestAiPage } from "./pages/BacktestAiPage";
 import { BillingVaultPage } from "./pages/BillingVaultPage";
 import { LiveMonitorPage } from "./pages/LiveMonitorPage";
+import { MembersManagePage } from "./pages/MembersManagePage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { ReferralPage } from "./pages/ReferralPage";
 import { SecurityAdminPage } from "./pages/SecurityAdminPage";
@@ -56,6 +58,7 @@ import { TutorialPage } from "./pages/TutorialPage";
 
 type PageKey =
   | "overview"
+  | "members"
   | "admin"
   | "strategy"
   | "monitor"
@@ -73,6 +76,9 @@ function resolveInitialRoute(): { page: PageKey; adminTab: AdminTabKey } {
   const adminTab: AdminTabKey = validTabs.includes(rawTab as AdminTabKey)
     ? (rawTab as AdminTabKey)
     : "finance";
+  if (path.startsWith("/members") || params.get("page") === "members") {
+    return { page: "members", adminTab };
+  }
   if (path.startsWith("/admin") || params.get("page") === "admin") {
     return { page: "admin", adminTab };
   }
@@ -88,11 +94,16 @@ function AppShell() {
   const [adminTab, setAdminTab] = useState<AdminTabKey>(initialRoute.adminTab);
   const setPage = useCallback((next: PageKey, nextAdminTab?: AdminTabKey) => {
     setPageState(next);
-    if (next === "admin") {
+    if (next === "members") {
+      window.history.replaceState(null, "", "/members");
+    } else if (next === "admin") {
       const targetTab = nextAdminTab || "finance";
       if (nextAdminTab) setAdminTab(nextAdminTab);
       window.history.replaceState(null, "", `/admin?tab=${targetTab}`);
-    } else if (window.location.pathname.startsWith("/admin")) {
+    } else if (
+      window.location.pathname.startsWith("/admin") ||
+      window.location.pathname.startsWith("/members")
+    ) {
       window.history.replaceState(null, "", "/");
     }
   }, []);
@@ -317,7 +328,20 @@ function AppShell() {
   const navItems: { id: PageKey; label: string; icon: React.ReactNode; badge?: string }[] = [
     { id: "overview", label: t("navOverview"), icon: <LayoutDashboard className="w-4 h-4" /> },
     ...(user.role === "admin"
-      ? [{ id: "admin" as PageKey, label: "站长管控台", icon: <Crown className="w-4 h-4 text-amber-400" />, badge: "OPS" }]
+      ? [
+          {
+            id: "members" as PageKey,
+            label: "会员管理",
+            icon: <Users className="w-4 h-4 text-indigo-300" />,
+            badge: "站长",
+          },
+          {
+            id: "admin" as PageKey,
+            label: "站长管控台",
+            icon: <Crown className="w-4 h-4 text-amber-400" />,
+            badge: "OPS",
+          },
+        ]
       : []),
     { id: "strategy", label: t("navStrategyHub"), icon: <Sparkles className="w-4 h-4" /> },
     { id: "monitor", label: t("navMonitor"), icon: <Activity className="w-4 h-4" /> },
@@ -633,6 +657,10 @@ function AppShell() {
               onNavigate={(p) => setPage(p)}
               onToast={showToast}
             />
+          )}
+
+          {page === "members" && user.role === "admin" && (
+            <MembersManagePage user={user} onRefresh={refreshData} onToast={showToast} />
           )}
 
           {page === "admin" && (

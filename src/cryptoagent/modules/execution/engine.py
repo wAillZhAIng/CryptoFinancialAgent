@@ -520,7 +520,7 @@ class ExecutionEngine:
         account = await session.scalar(
             select(ExchangeAccount).where(ExchangeAccount.id == bot.exchange_account_id)
         )
-        if user is None or account is None or account.status != "active":
+        if user is None or user.status != "active" or account is None or account.status != "active":
             return TickResult(bot.id, False, bot.state, "inactive_user_or_exchange_account")
 
         adapter, adapter_err = self._resolve_adapter(bot, account)

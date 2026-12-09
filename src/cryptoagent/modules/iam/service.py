@@ -86,11 +86,17 @@ async def register_user(
         referred_by_id = referrer.id
 
     user_count = await session.scalar(select(func.count()).select_from(User))
-    # In production, only explicit ADMIN_BOOTSTRAP_EMAIL gets auto-admin (closes first-user race)
-    is_bootstrap_admin = (
-        bool(settings.admin_bootstrap_email)
-        and normalized_email == settings.admin_bootstrap_email.strip().lower()
-    ) or (settings.app_env != "production" and user_count == 0)
+    admin_count = await session.scalar(
+        select(func.count()).select_from(User).where(User.role == "admin")
+    )
+    # Sole-stationmaster model: never allow more than 1 admin account via registration
+    is_bootstrap_admin = (admin_count or 0) == 0 and (
+        (
+            bool(settings.admin_bootstrap_email)
+            and normalized_email == settings.admin_bootstrap_email.strip().lower()
+        )
+        or (settings.app_env != "production" and user_count == 0)
+    )
 
     own_code = await generate_unique_referral_code(session)
     user = User(
@@ -174,7 +180,13 @@ async def login_user(
         await session.commit()
         raise AuthError("invalid_credentials", "Invalid email or password", status_code=401)
     if user.status != "active":
-        raise AuthError("account_suspended", "User account is not active", status_code=403)
+        reason_part = f"（原因：{user.ban_reason}）" if user.ban_reason else ""
+        support = settings.normalized_support_telegram_handle
+        raise AuthError(
+            "account_suspended",
+            f"账户因违规已被封禁{reason_part}，如有异议请联系官方客服 @{support}",
+            status_code=403,
+        )
 
     if user.is_2fa_enabled:
         if not totp_code:

@@ -392,6 +392,8 @@ export interface AdminUserDetail {
   role: string;
   plan_tier: string;
   status: string;
+  ban_reason?: string | null;
+  banned_at?: string | null;
   email_verified: boolean;
   is_2fa_enabled: boolean;
   referral_code: string;
@@ -851,10 +853,16 @@ export const api = {
     }),
   adminOverview: () => apiRequest<AdminOverview>("/admin/overview"),
   adminUsersDetail: () => apiRequest<AdminUserDetail[]>("/admin/users/detail"),
-  adminSetUserStatus: (userId: string, status: "active" | "suspended") =>
-    apiRequest<{ status: string }>(`/admin/users/${userId}/status`, {
+  adminSetUserStatus: (userId: string, status: "active" | "suspended", ban_reason?: string) =>
+    apiRequest<{
+      user_id: string;
+      status: string;
+      ban_reason?: string | null;
+      banned_at?: string | null;
+      stopped_bots?: number;
+    }>(`/admin/users/${userId}/status`, {
       method: "POST",
-      body: JSON.stringify({ status }),
+      body: JSON.stringify({ status, ban_reason: ban_reason || null }),
     }),
   adminSetUserPlan: (userId: string, plan_tier: "free" | "pro" | "vip") =>
     apiRequest<{ plan_tier: string }>(`/admin/users/${userId}/plan`, {

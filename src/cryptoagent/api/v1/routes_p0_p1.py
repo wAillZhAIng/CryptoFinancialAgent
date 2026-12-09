@@ -90,6 +90,7 @@ class SubscribePlanReq(BaseModel):
 
 class AdminUserStatusReq(BaseModel):
     status: str = Field(pattern="^(active|suspended)$")
+    ban_reason: str | None = Field(default=None, max_length=255)
 
 
 class AdminUserPlanReq(BaseModel):
@@ -573,6 +574,8 @@ async def admin_users_detail(
                 "role": u.role,
                 "plan_tier": u.plan_tier,
                 "status": u.status,
+                "ban_reason": u.ban_reason,
+                "banned_at": u.banned_at.isoformat() if u.banned_at else None,
                 "email_verified": u.email_verified,
                 "is_2fa_enabled": u.is_2fa_enabled,
                 "referral_code": u.referral_code,
@@ -594,28 +597,92 @@ async def admin_set_user_status(
     request: Request,
     admin: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
-) -> dict[str, str]:
+) -> dict[str, Any]:
     target = await db.scalar(select(User).where(User.id == user_id))
     if target is None:
         raise HTTPException(
             status_code=404, detail={"code": "user_not_found", "message": "Not found"}
         )
-    if target.id == admin.id and body.status == "suspended":
+    if body.status == "suspended" and (target.id == admin.id or target.role == "admin"):
         raise HTTPException(
             status_code=400,
-            detail={"code": "cannot_suspend_self", "message": "Cannot suspend self"},
+            detail={
+                "code": "cannot_suspend_self",
+                "message": "站长主账号受防误封保护，不可封禁",
+            },
         )
-    target.status = body.status
-    await record_audit_log(
-        db,
-        user_id=admin.id,
-        action="admin_set_user_status",
-        resource=f"user:{target.id}",
-        ip_addr=get_client_ip(request),
-        metadata={"status": body.status},
-    )
+    ip = get_client_ip(request)
+    now = datetime.now(UTC)
+    stopped_bots = 0
+    if body.status == "suspended":
+        reason = (body.ban_reason or "违反平台服务协议").strip()[:255] or "违反平台服务协议"
+        target.status = "suspended"
+        target.ban_reason = reason
+        target.banned_at = now
+        # 1. Revoke all refresh tokens
+        await db.execute(
+            update(RefreshToken)
+            .where(RefreshToken.user_id == target.id, RefreshToken.revoked_at.is_(None))
+            .values(revoked_at=now)
+        )
+        # 2. Force-stop any running / reduce_only bots owned by the suspended user
+        active_bots = list(
+            (
+                await db.execute(
+                    select(BotInstance).where(
+                        BotInstance.user_id == target.id,
+                        BotInstance.state.in_(("running", "reduce_only")),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for b in active_bots:
+            b.state = "stopped"
+            stopped_bots += 1
+        # 3. Emit revoke_all_sessions audit event on target so live access JWTs fail immediately
+        await record_audit_log(
+            db,
+            user_id=target.id,
+            action="revoke_all_sessions",
+            resource=f"user:{target.id}",
+            ip_addr=ip,
+            metadata={"reason": "stationmaster_ban", "ban_reason": reason},
+        )
+        await record_audit_log(
+            db,
+            user_id=admin.id,
+            action="admin_set_user_status",
+            resource=f"user:{target.id}",
+            ip_addr=ip,
+            metadata={
+                "status": "suspended",
+                "target_email": target.email,
+                "ban_reason": reason,
+                "stopped_bots": stopped_bots,
+            },
+        )
+    else:
+        target.status = "active"
+        target.ban_reason = None
+        target.banned_at = None
+        await record_audit_log(
+            db,
+            user_id=admin.id,
+            action="admin_set_user_status",
+            resource=f"user:{target.id}",
+            ip_addr=ip,
+            metadata={"status": "active", "target_email": target.email},
+        )
     await db.commit()
-    return {"user_id": str(target.id), "status": target.status}
+    return {
+        "user_id": str(target.id),
+        "status": target.status,
+        "ban_reason": target.ban_reason,
+        "banned_at": target.banned_at.isoformat() if target.banned_at else None,
+        "stopped_bots": stopped_bots,
+    }
 
 
 @router.post("/admin/users/{user_id}/plan")

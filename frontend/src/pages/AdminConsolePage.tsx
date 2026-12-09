@@ -249,9 +249,18 @@ export function AdminConsolePage({
 
   async function handleToggleUserStatus(u: AdminUserDetail) {
     const next = u.status === "active" ? "suspended" : "active";
+    let reason: string | undefined;
+    if (next === "suspended") {
+      const input = window.prompt(
+        `确认封禁会员 ${u.email}？请输入违规原因（封禁将同步踢出会话并急停其全部机器人）：`,
+        "违反平台安全与风控服务协议"
+      );
+      if (input === null) return;
+      reason = input.trim() || "违反平台安全与风控服务协议";
+    }
     try {
-      await api.adminSetUserStatus(u.id, next);
-      onToast(`${u.email} 状态已变更为 ${next}`, "ok");
+      await api.adminSetUserStatus(u.id, next, reason);
+      onToast(`${u.email} 状态已变更为 ${next === "suspended" ? "已封禁" : "正常"}`, "ok");
       await loadAll();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "修改用户状态失败", "err");
