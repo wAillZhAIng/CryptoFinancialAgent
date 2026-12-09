@@ -333,3 +333,91 @@ async def test_mainnet_sandbox_gate_blocks_real_orders_until_unlocked(tmp_path: 
             )
             assert sim.status_code == 403
             assert sim.json()["detail"]["code"] == "simulation_disabled"
+
+
+@pytest.mark.asyncio
+async def test_flexible_any_email_registration_no_verification_and_admin_reset(
+    tmp_path: Path,
+) -> None:
+    """Any syntactically valid email registers directly without email verification codes."""
+    settings = Settings(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'flex_email.db'}",
+        app_env="development",
+        enable_background_loop=False,
+        market_data_source="synthetic",
+        tron_network="nile_testnet",
+        tron_receiver_address=IMMUTABLE_RECEIVER_ADDRESS,
+        tron_pinned_mainnet_receiver=IMMUTABLE_RECEIVER_ADDRESS,
+        allow_real_mainnet_deposits=False,
+        redis_url="",
+    )
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            # 1. Reserved .local / custom / standard emails all register immediately as verified
+            valid_emails = [
+                "admin-owner@sandbox.local",
+                "trader01@my-custom-box",
+                "12345678@qq.com",
+            ]
+            created_ids: dict[str, str] = {}
+            for em in valid_emails:
+                r = await client.post(
+                    "/api/v1/auth/register",
+                    json={"email": em, "password": "Password123!"},
+                )
+                assert r.status_code == 201, r.text
+                body = r.json()
+                assert body["email"] == em
+                assert body["email_verified"] is True
+                created_ids[em] = body["id"]
+
+            # 2. Malformed strings still cleanly rejected
+            for bad in ["not-an-email", "a b@c.com", "@domain.com", "user@", "a@b@c.com"]:
+                r_bad = await client.post(
+                    "/api/v1/auth/register",
+                    json={"email": bad, "password": "Password123!"},
+                )
+                assert r_bad.status_code == 422
+
+            # 3. Login works for both admin (.local) and regular user (custom box)
+            admin_login = await client.post(
+                "/api/v1/auth/login",
+                json={"email": "admin-owner@sandbox.local", "password": "Password123!"},
+            )
+            assert admin_login.status_code == 200
+            admin_hdr = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+            user_login = await client.post(
+                "/api/v1/auth/login",
+                json={"email": "trader01@my-custom-box", "password": "Password123!"},
+            )
+            assert user_login.status_code == 200
+            old_user_hdr = {"Authorization": f"Bearer {user_login.json()['access_token']}"}
+
+            # 4. Regular user cannot call admin password reset
+            forbid = await client.post(
+                f"/api/v1/admin/users/{created_ids['12345678@qq.com']}/reset-password",
+                headers=old_user_hdr,
+                json={"new_password": "NewPassword456!"},
+            )
+            assert forbid.status_code == 403
+
+            # 5. Admin resets user password -> old JWT revoked immediately, new password logs in
+            reset = await client.post(
+                f"/api/v1/admin/users/{created_ids['trader01@my-custom-box']}/reset-password",
+                headers=admin_hdr,
+                json={"new_password": "ResetByAdmin999!"},
+            )
+            assert reset.status_code == 200
+
+            stale = await client.get("/api/v1/auth/me", headers=old_user_hdr)
+            assert stale.status_code == 401
+            assert stale.json()["detail"]["code"] == "token_revoked"
+
+            new_login = await client.post(
+                "/api/v1/auth/login",
+                json={"email": "trader01@my-custom-box", "password": "ResetByAdmin999!"},
+            )
+            assert new_login.status_code == 200
+

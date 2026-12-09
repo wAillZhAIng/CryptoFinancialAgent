@@ -99,6 +99,7 @@ async def register_user(
         role="admin" if is_bootstrap_admin else "user",
         plan_tier="free",
         status="active",
+        email_verified=True,
         referral_code=own_code,
         referred_by_user_id=referred_by_id,
         accepted_terms_at=datetime.now(UTC) if accepted_terms else None,

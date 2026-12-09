@@ -5,26 +5,44 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 from decimal import Decimal
-from typing import Any
+from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+
+
+def _validate_flexible_email(value: str) -> str:
+    """Allow any syntactically valid email string (no DNS/MX or TLD blacklist)."""
+    cleaned = value.strip().lower()
+    if len(cleaned) < 3 or len(cleaned) > 254:
+        raise ValueError("Invalid email length")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError("Email must not contain whitespace or control characters")
+    if cleaned.count("@") != 1:
+        raise ValueError("Email must contain a single @ separator")
+    local, domain = cleaned.split("@", 1)
+    if not local or not domain or domain.startswith(".") or domain.endswith(".") or ".." in domain:
+        raise ValueError("Invalid email format")
+    return cleaned
+
+
+FlexibleEmail = Annotated[str, AfterValidator(_validate_flexible_email)]
 
 # === Auth ===
 
 
 class RegisterRequest(BaseModel):
-    email: EmailStr
+    email: FlexibleEmail
     password: str = Field(min_length=8, max_length=128)
     referral_code: str | None = Field(default=None, max_length=32)
     accept_terms: bool = True
 
 
 class PasswordResetRequest(BaseModel):
-    email: EmailStr
+    email: FlexibleEmail
 
 
 class PasswordResetConfirmRequest(BaseModel):
-    email: EmailStr
+    email: FlexibleEmail
     code: str = Field(min_length=6, max_length=10)
     new_password: str = Field(min_length=8, max_length=128)
 
@@ -34,7 +52,7 @@ class EmailVerifyConfirmRequest(BaseModel):
 
 
 class LoginRequest(BaseModel):
-    email: EmailStr
+    email: FlexibleEmail
     password: str
     totp_code: str | None = None
     device_info: str | None = None
@@ -56,7 +74,7 @@ class UserResponse(BaseModel):
     role: str
     plan_tier: str
     is_2fa_enabled: bool
-    email_verified: bool = False
+    email_verified: bool = True
     plan_expires_at: datetime | None = None
     accepted_live_risk_at: datetime | None = None
     telegram_chat_id: str | None = None
@@ -144,7 +162,7 @@ class FeePolicyResponse(BaseModel):
 
 
 class AdminTopupRequest(BaseModel):
-    user_email: EmailStr
+    user_email: FlexibleEmail
     amount: Decimal = Field(gt=0)
     idempotency_key: str | None = Field(default=None, max_length=128)
 

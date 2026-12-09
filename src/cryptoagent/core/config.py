@@ -74,13 +74,13 @@ class Settings(BaseSettings):
     public_egress_ip: str = ""
     support_telegram_handle: str = "nblol"
 
-    # === P0: Email Verification & Forgot Password (SMTP; logs in dev when empty) ===
+    # === Optional legacy SMTP settings (email is identifier only; no email verification) ===
     smtp_host: str = ""
     smtp_port: int = 587
     smtp_user: str = ""
     smtp_password: str = ""
     smtp_from_email: str = "noreply@cryptoagent.local"
-    expose_dev_email_code: bool = True
+    expose_dev_email_code: bool = False
 
     # === P0: Telegram Bot Alerts ===
     telegram_bot_token: str = ""

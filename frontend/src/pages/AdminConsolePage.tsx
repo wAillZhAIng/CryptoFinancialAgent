@@ -268,6 +268,22 @@ export function AdminConsolePage({
     }
   }
 
+  async function handleAdminResetPassword(u: AdminUserDetail) {
+    const newPwd = window.prompt(`为 ${u.email} 设置新密码（至少 8 位）：`);
+    if (!newPwd) return;
+    if (newPwd.length < 8) {
+      onToast("新密码至少需要 8 位字符", "err");
+      return;
+    }
+    try {
+      await api.adminResetUserPassword(u.id, newPwd);
+      onToast(`已重置 ${u.email} 的密码，并强制失效其旧登录会话`, "ok");
+      await loadAll();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "重置密码失败", "err");
+    }
+  }
+
   async function handleResolveUnmatched(txId: number) {
     const email = (claimEmails[txId] || "").trim();
     if (!email) {
@@ -713,7 +729,8 @@ export function AdminConsolePage({
             <div className="flex-1 min-w-[220px]">
               <label className="block text-[11px] text-slate-400 mb-1">站长人工充值目标邮箱</label>
               <input
-                type="email"
+                type="text"
+                inputMode="email"
                 required
                 value={topupEmail}
                 onChange={(e) => setTopupEmail(e.target.value)}
@@ -881,7 +898,13 @@ export function AdminConsolePage({
                         </span>
                         <StatusBadge value={u.status} />
                       </td>
-                      <td className="py-2.5 text-right">
+                      <td className="py-2.5 text-right space-x-2 whitespace-nowrap">
+                        <button
+                          onClick={() => handleAdminResetPassword(u)}
+                          className="px-2.5 py-1 rounded-lg font-bold cursor-pointer bg-amber-500/20 text-amber-300 hover:bg-amber-500/35"
+                        >
+                          重置密码
+                        </button>
                         {u.id !== user.id && (
                           <button
                             onClick={() => handleToggleUserStatus(u)}
@@ -934,7 +957,8 @@ export function AdminConsolePage({
                     ) : (
                       <div className="flex items-center gap-2">
                         <input
-                          type="email"
+                          type="text"
+                          inputMode="email"
                           placeholder="输入入账用户邮箱"
                           value={claimEmails[tx.id] || ""}
                           onChange={(e) => setClaimEmails((p) => ({ ...p, [tx.id]: e.target.value }))}

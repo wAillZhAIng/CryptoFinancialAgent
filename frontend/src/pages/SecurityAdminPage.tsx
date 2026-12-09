@@ -6,7 +6,6 @@ import {
   Headphones,
   Laptop,
   Lock,
-  Mail,
   Scale,
   Send,
   ShieldCheck,
@@ -43,7 +42,6 @@ export function SecurityAdminPage({
   const { t } = useI18n();
   const [totpSecret, setTotpSecret] = useState("");
   const [totpCode, setTotpCode] = useState("");
-  const [verifyCode, setVerifyCode] = useState("");
 
   // Telegram settings
   const [tgChatId, setTgChatId] = useState(user.telegram_chat_id || "");
@@ -131,27 +129,6 @@ export function SecurityAdminPage({
       await onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "2FA verification failed", "err");
-    }
-  }
-
-  async function handleRequestVerifyEmail() {
-    try {
-      await api.requestVerifyEmail();
-      onToast("验证码已发送到您的邮箱", "ok");
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "Failed to send verification code", "err");
-    }
-  }
-
-  async function handleConfirmVerifyEmail(e: React.FormEvent) {
-    e.preventDefault();
-    try {
-      await api.confirmVerifyEmail(verifyCode);
-      setVerifyCode("");
-      onToast("邮箱验证成功！", "ok");
-      await onRefresh();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "Email verification failed", "err");
     }
   }
 
@@ -295,11 +272,7 @@ export function SecurityAdminPage({
               <span className="text-slate-400">{t("email")}</span>
               <span className="font-semibold text-slate-100 flex items-center gap-1.5">
                 {user.email}
-                {user.email_verified ? (
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                ) : (
-                  <span className="text-[10px] text-amber-400">(未验证)</span>
-                )}
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
               </span>
             </div>
             <div className="flex justify-between">
@@ -309,39 +282,6 @@ export function SecurityAdminPage({
               </span>
             </div>
           </div>
-
-          {!user.email_verified && (
-            <form onSubmit={handleConfirmVerifyEmail} className="space-y-2 pt-2 border-t border-[#1f283d]">
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-slate-300 flex items-center gap-1.5">
-                  <Mail className="w-3.5 h-3.5 text-indigo-400" /> 邮箱验证
-                </span>
-                <button
-                  type="button"
-                  onClick={handleRequestVerifyEmail}
-                  className="text-indigo-400 hover:text-indigo-300 font-semibold cursor-pointer"
-                >
-                  发送 6 位验证码
-                </button>
-              </div>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  required
-                  value={verifyCode}
-                  onChange={(e) => setVerifyCode(e.target.value)}
-                  placeholder="输入邮箱验证码"
-                  className="flex-1 px-3 py-1.5 rounded-xl bg-[#0b0e14] border border-[#24304a] text-xs"
-                />
-                <button
-                  type="submit"
-                  className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white cursor-pointer"
-                >
-                  验证邮箱
-                </button>
-              </div>
-            </form>
-          )}
 
           <button
             onClick={handleSetup2FA}
@@ -754,7 +694,8 @@ export function SecurityAdminPage({
           {/* Quick Manual Top-up */}
           <form onSubmit={handleAdminTopup} className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <input
-              type="email"
+              type="text"
+              inputMode="email"
               required
               value={topupEmail}
               onChange={(e) => setTopupEmail(e.target.value)}
@@ -820,7 +761,8 @@ export function SecurityAdminPage({
                           ) : (
                             <div className="flex gap-2">
                               <input
-                                type="email"
+                                type="text"
+                                inputMode="email"
                                 value={claimEmails[tx.id] || ""}
                                 onChange={(e) =>
                                   setClaimEmails({ ...claimEmails, [tx.id]: e.target.value })
