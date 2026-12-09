@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useState } from "react";
 import {
   Activity,
   AlertTriangle,
+  Ban,
   Brain,
+  CheckCircle2,
   Crown,
   Headphones,
   KeyRound,
@@ -10,8 +12,10 @@ import {
   RefreshCw,
   Scale,
   ScrollText,
+  Search,
   Settings,
   ShieldAlert,
+  ShieldCheck,
   Users,
 } from "lucide-react";
 import { StatusBadge } from "../components/StatusBadge";
@@ -32,6 +36,13 @@ import {
 } from "../lib/api";
 
 export type AdminTabKey = "finance" | "bots" | "users" | "ops" | "audit";
+
+const PRESET_BAN_REASONS = [
+  "高频异常脚本刷接口 / 恶意占用撮合队列",
+  "恶意伪造充值 TxHash 申诉单",
+  "多号违规套取邀请返利",
+  "违反平台安全与风控服务协议",
+];
 
 export function AdminConsolePage({
   user,
@@ -71,6 +82,11 @@ export function AdminConsolePage({
   const [claimEmails, setClaimEmails] = useState<Record<number, string>>({});
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [auditFilter, setAuditFilter] = useState("");
+  const [memberStatusFilter, setMemberStatusFilter] = useState<"all" | "active" | "suspended">("all");
+  const [memberSearch, setMemberSearch] = useState("");
+  const [banTarget, setBanTarget] = useState<AdminUserDetail | null>(null);
+  const [banReason, setBanReason] = useState(PRESET_BAN_REASONS[0]);
+  const [submittingBan, setSubmittingBan] = useState(false);
 
   // Policy edits
   const [policyDrafts, setPolicyDrafts] = useState<
@@ -247,23 +263,38 @@ export function AdminConsolePage({
     }
   }
 
-  async function handleToggleUserStatus(u: AdminUserDetail) {
-    const next = u.status === "active" ? "suspended" : "active";
-    let reason: string | undefined;
-    if (next === "suspended") {
-      const input = window.prompt(
-        `确认封禁会员 ${u.email}？请输入违规原因（封禁将同步踢出会话并急停其全部机器人）：`,
-        "违反平台安全与风控服务协议"
-      );
-      if (input === null) return;
-      reason = input.trim() || "违反平台安全与风控服务协议";
-    }
+  function openBanDrawer(target: AdminUserDetail) {
+    if (target.id === user.id || target.role === "admin") return;
+    setBanTarget(target);
+    setBanReason(PRESET_BAN_REASONS[0]);
+  }
+
+  async function handleConfirmBan() {
+    if (!banTarget) return;
+    const reason = banReason.trim() || "违反平台安全与风控服务协议";
+    setSubmittingBan(true);
     try {
-      await api.adminSetUserStatus(u.id, next, reason);
-      onToast(`${u.email} 状态已变更为 ${next === "suspended" ? "已封禁" : "正常"}`, "ok");
-      await loadAll();
+      const res = await api.adminSetUserStatus(banTarget.id, "suspended", reason);
+      onToast(
+        `已封禁 ${banTarget.email}（踢出在线会话并急停 ${res.stopped_bots ?? 0} 台运行中机器人）`,
+        "ok"
+      );
+      setBanTarget(null);
+      await Promise.all([loadAll(), onRefresh()]);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "修改用户状态失败", "err");
+      onToast(err instanceof Error ? err.message : "封禁失败", "err");
+    } finally {
+      setSubmittingBan(false);
+    }
+  }
+
+  async function handleUnbanUser(u: AdminUserDetail) {
+    try {
+      await api.adminSetUserStatus(u.id, "active");
+      onToast(`已解封恢复会员 ${u.email}`, "ok");
+      await Promise.all([loadAll(), onRefresh()]);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "解封失败", "err");
     }
   }
 
@@ -331,7 +362,7 @@ export function AdminConsolePage({
       icon: <Activity className="w-4 h-4" />,
       badge: runningBots + reduceOnlyBots,
     },
-    { id: "users", label: "用户与费率策略", icon: <Users className="w-4 h-4" />, badge: users.length },
+    { id: "users", label: "会员管理与费率", icon: <Users className="w-4 h-4" />, badge: users.length },
     {
       id: "ops",
       label: "补单与客服工单",
@@ -727,214 +758,445 @@ export function AdminConsolePage({
         </div>
       )}
 
-      {/* TAB 3: Users, Top-up & Fee Policy Governance */}
-      {tab === "users" && (
-        <div className="space-y-5">
-          {/* Manual Top-up */}
-          <form
-            onSubmit={handleAdminTopup}
-            className="rounded-2xl bg-[#111725] border border-[#1E273B] p-5 flex flex-wrap items-end gap-3"
-          >
-            <div className="flex-1 min-w-[220px]">
-              <label className="block text-[11px] text-slate-400 mb-1">站长人工充值目标邮箱</label>
-              <input
-                type="text"
-                inputMode="email"
-                required
-                value={topupEmail}
-                onChange={(e) => setTopupEmail(e.target.value)}
-                className="w-full rounded-xl bg-[#0B0F1A] border border-[#24304A] px-3 py-2 text-xs text-white"
-              />
-            </div>
-            <div className="w-36">
-              <label className="block text-[11px] text-slate-400 mb-1">充值 Credits</label>
-              <input
-                type="number"
-                step="0.01"
-                min="0.01"
-                required
-                value={topupAmount}
-                onChange={(e) => setTopupAmount(e.target.value)}
-                className="w-full rounded-xl bg-[#0B0F1A] border border-[#24304A] px-3 py-2 text-xs text-white"
-              />
-            </div>
-            <button
-              type="submit"
-              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer"
-            >
-              立即入账（含 5% 返利）
-            </button>
-          </form>
+      {/* TAB 3: Member Governance, Ban/Unban, Top-up & Fee Policy */}
+      {tab === "users" && (() => {
+        const totalMembers = users.length;
+        const activeMembers = users.filter((u) => u.status === "active").length;
+        const bannedMembers = users.filter((u) => u.status !== "active").length;
+        const mq = memberSearch.trim().toLowerCase();
+        const filteredUsers = users.filter((u) => {
+          if (memberStatusFilter === "active" && u.status !== "active") return false;
+          if (memberStatusFilter === "suspended" && u.status === "active") return false;
+          if (!mq) return true;
+          return (
+            u.email.toLowerCase().includes(mq) ||
+            u.id.toLowerCase().includes(mq) ||
+            u.referral_code.toLowerCase().includes(mq) ||
+            (u.ban_reason || "").toLowerCase().includes(mq)
+          );
+        });
 
-          {/* Live Fee Policy Editor */}
-          <div className="rounded-2xl bg-[#111725] border border-[#1E273B] p-5 space-y-3">
-            <h3 className="text-sm font-bold text-white flex items-center gap-2">
-              <Settings className="w-4 h-4 text-amber-400" />
-              套餐费率与风控红线实时热更新（FeePolicy）
-            </h3>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              {policies.map((p) => {
-                const d = policyDrafts[p.plan_tier];
-                if (!d) return null;
-                return (
-                  <div
-                    key={p.plan_tier}
-                    className="rounded-xl bg-[#0C101B] border border-[#222C42] p-4 space-y-2.5 text-xs"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="font-extrabold uppercase text-amber-300">{p.plan_tier} 档位</span>
-                      <button
-                        onClick={() => handleSavePolicy(p.plan_tier)}
-                        className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-bold cursor-pointer"
-                      >
-                        保存生效
-                      </button>
+        return (
+          <div className="space-y-5">
+            {/* 4 Member Governance KPI Cards */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+              <div className="rounded-2xl bg-[#111725] border border-[#1E273B] p-4">
+                <div className="text-xs text-slate-400">全站注册会员</div>
+                <div className="text-xl font-extrabold text-white mt-1 tabular-nums">
+                  {totalMembers} 人
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">唯一站长主号防误封保护中</div>
+              </div>
+              <div className="rounded-2xl bg-[#111725] border border-[#1E273B] p-4">
+                <div className="text-xs text-slate-400">正常活跃账号</div>
+                <div className="text-xl font-extrabold text-emerald-400 mt-1 tabular-nums">
+                  {activeMembers} 人
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">登录与量化策略权限正常</div>
+              </div>
+              <div className="rounded-2xl bg-[#111725] border border-[#1E273B] p-4">
+                <div className="text-xs text-slate-400">已封禁违规账号</div>
+                <div className="text-xl font-extrabold text-rose-400 mt-1 tabular-nums">
+                  {bannedMembers} 人
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">会话与后台机器人已切断</div>
+              </div>
+              <div className="rounded-2xl bg-[#111725] border border-[#1E273B] p-4">
+                <div className="text-xs text-slate-400">封禁自动急停保护</div>
+                <div className="text-xl font-extrabold text-indigo-300 mt-1 flex items-center gap-1.5">
+                  <ShieldCheck className="w-5 h-5 text-emerald-400" />
+                  已启用
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">引擎层实时拦截非 active 账号</div>
+              </div>
+            </div>
+
+            {/* L3 Violation Ban Confirmation Drawer */}
+            {banTarget && (
+              <div className="rounded-2xl bg-[#191219] border-2 border-rose-500/70 p-5 space-y-3.5 shadow-2xl">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-bold text-rose-400 flex items-center gap-1.5">
+                      <ShieldAlert className="w-4 h-4" />
+                      L3 违规账号封禁与实时断流确认
                     </div>
-                    <label className="block">
-                      <span className="text-slate-400">平台抽佣 (bps，10 = 0.1%)</span>
-                      <input
-                        value={d.commission_bps}
-                        onChange={(e) =>
-                          setPolicyDrafts((prev) => ({
-                            ...prev,
-                            [p.plan_tier]: { ...d, commission_bps: e.target.value },
-                          }))
-                        }
-                        className="mt-1 w-full rounded-lg bg-[#141B2D] border border-[#27334E] px-2.5 py-1.5 text-white font-mono"
-                      />
-                    </label>
-                    <label className="block">
-                      <span className="text-slate-400">低余额自动切只减仓阈值 (Cr)</span>
-                      <input
-                        value={d.reduce_only_threshold}
-                        onChange={(e) =>
-                          setPolicyDrafts((prev) => ({
-                            ...prev,
-                            [p.plan_tier]: { ...d, reduce_only_threshold: e.target.value },
-                          }))
-                        }
-                        className="mt-1 w-full rounded-lg bg-[#141B2D] border border-[#27334E] px-2.5 py-1.5 text-white font-mono"
-                      />
-                    </label>
-                    <div className="grid grid-cols-2 gap-2">
-                      <label className="block">
-                        <span className="text-slate-400">最大并发机器人</span>
-                        <input
-                          type="number"
-                          value={d.max_active_bots}
-                          onChange={(e) =>
-                            setPolicyDrafts((prev) => ({
-                              ...prev,
-                              [p.plan_tier]: { ...d, max_active_bots: Number(e.target.value) },
-                            }))
-                          }
-                          className="mt-1 w-full rounded-lg bg-[#141B2D] border border-[#27334E] px-2.5 py-1.5 text-white font-mono"
-                        />
-                      </label>
-                      <label className="block">
-                        <span className="text-slate-400">每日 AI 限额</span>
-                        <input
-                          type="number"
-                          value={d.max_llm_calls_day}
-                          onChange={(e) =>
-                            setPolicyDrafts((prev) => ({
-                              ...prev,
-                              [p.plan_tier]: { ...d, max_llm_calls_day: Number(e.target.value) },
-                            }))
-                          }
-                          className="mt-1 w-full rounded-lg bg-[#141B2D] border border-[#27334E] px-2.5 py-1.5 text-white font-mono"
-                        />
-                      </label>
+                    <div className="text-sm font-bold text-white mt-1">
+                      目标账号：<span className="text-rose-200">{banTarget.email}</span>
+                      <span className="text-xs font-mono text-slate-400 ml-2">
+                        (可用 {Number(banTarget.available_credits).toFixed(2)} Cr · 活跃机器人{" "}
+                        {banTarget.active_bots} 台)
+                      </span>
                     </div>
                   </div>
-                );
-              })}
-            </div>
-          </div>
+                  <button
+                    type="button"
+                    onClick={() => setBanTarget(null)}
+                    className="px-2.5 py-1 rounded-lg bg-[#241B26] border border-rose-500/30 text-xs text-slate-300 hover:text-white cursor-pointer"
+                  >
+                    取消
+                  </button>
+                </div>
 
-          {/* Users Management Table */}
-          <div className="rounded-2xl bg-[#111725] border border-[#1E273B] p-5 space-y-3">
-            <h3 className="text-sm font-bold text-white">全站注册用户管控台（共 {users.length} 人）</h3>
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs text-left">
-                <thead className="text-slate-400 border-b border-[#1E273B]">
-                  <tr>
-                    <th className="py-2 pr-3">邮箱 / 角色</th>
-                    <th className="py-2 pr-3">套餐</th>
-                    <th className="py-2 pr-3">可用 / 冻结 / 欠费</th>
-                    <th className="py-2 pr-3">活跃机器人</th>
-                    <th className="py-2 pr-3">2FA / 状态</th>
-                    <th className="py-2 text-right">站长管控</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#1A2233]">
-                  {users.map((u) => (
-                    <tr key={u.id}>
-                      <td className="py-2.5 pr-3">
-                        <div className="font-semibold text-slate-100">{u.email}</div>
-                        <div className="text-[10px] text-slate-400 uppercase">
-                          {u.role} · 邀请码 {u.referral_code}
-                        </div>
-                      </td>
-                      <td className="py-2.5 pr-3">
-                        <select
-                          value={u.plan_tier}
-                          onChange={(e) =>
-                            handleChangeUserPlan(u.id, e.target.value as "free" | "pro" | "vip")
-                          }
-                          className="bg-[#0B0F1A] border border-[#25314B] rounded-lg px-2 py-1 text-xs font-bold uppercase text-indigo-300"
-                        >
-                          <option value="free">FREE</option>
-                          <option value="pro">PRO</option>
-                          <option value="vip">VIP</option>
-                        </select>
-                      </td>
-                      <td className="py-2.5 pr-3 font-mono">
-                        <span className="text-emerald-300">{Number(u.available_credits).toFixed(2)}</span> /{" "}
-                        <span className="text-slate-400">{Number(u.frozen_credits).toFixed(2)}</span> /{" "}
-                        <span className="text-amber-300">{Number(u.fee_shortfall_credits || 0).toFixed(2)}</span>
-                      </td>
-                      <td className="py-2.5 pr-3 font-mono">{u.active_bots}</td>
-                      <td className="py-2.5 pr-3 space-x-1">
-                        <span
-                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                            u.is_2fa_enabled
-                              ? "bg-emerald-500/20 text-emerald-300"
-                              : "bg-slate-700 text-slate-400"
-                          }`}
-                        >
-                          {u.is_2fa_enabled ? "2FA ON" : "NO 2FA"}
-                        </span>
-                        <StatusBadge value={u.status} />
-                      </td>
-                      <td className="py-2.5 text-right space-x-2 whitespace-nowrap">
-                        <button
-                          onClick={() => handleAdminResetPassword(u)}
-                          className="px-2.5 py-1 rounded-lg font-bold cursor-pointer bg-amber-500/20 text-amber-300 hover:bg-amber-500/35"
-                        >
-                          重置密码
-                        </button>
-                        {u.id !== user.id && (
-                          <button
-                            onClick={() => handleToggleUserStatus(u)}
-                            className={`px-2.5 py-1 rounded-lg font-bold cursor-pointer ${
-                              u.status === "active"
-                                ? "bg-rose-600/25 text-rose-300 hover:bg-rose-600/40"
-                                : "bg-emerald-600/25 text-emerald-300 hover:bg-emerald-600/40"
-                            }`}
-                          >
-                            {u.status === "active" ? "封禁" : "解封"}
-                          </button>
-                        )}
-                      </td>
-                    </tr>
+                <div className="space-y-2">
+                  <div className="text-xs text-slate-300">
+                    快捷选择违规类型（点击填入，写入不可变安全审计日志）：
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {PRESET_BAN_REASONS.map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setBanReason(preset)}
+                        className={`px-2.5 py-1 rounded-lg text-xs border transition cursor-pointer ${
+                          banReason === preset
+                            ? "bg-rose-500/25 border-rose-400 text-rose-200 font-semibold"
+                            : "bg-[#10141F] border-[#27314A] text-slate-300 hover:border-rose-400/50"
+                        }`}
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                  </div>
+                  <input
+                    type="text"
+                    value={banReason}
+                    onChange={(e) => setBanReason(e.target.value)}
+                    placeholder="输入具体违规封禁原因（必填）"
+                    className="w-full px-3.5 py-2 rounded-xl bg-[#0B0E14] border border-rose-500/40 text-xs text-white focus:outline-none focus:border-rose-400"
+                  />
+                </div>
+
+                <div className="rounded-xl bg-[#0E111A] border border-[#252D42] p-3.5 text-xs space-y-1 text-slate-300">
+                  <div className="font-bold text-slate-100">执行封禁将自动原子联动以下安全动作：</div>
+                  <ul className="list-disc pl-4 space-y-1 text-slate-400">
+                    <li>立即吊销该会员全部 Refresh Token 与在线 Access JWT，网页端秒级踢下线</li>
+                    <li>强制急停（STOPPED）该会员名下所有运行中 / 只减仓机器人，引擎层硬拦截禁止继续下单</li>
+                    <li>完整保留燃料费钱包账本与历史订单流水不删号，若误判可随时一键解封恢复</li>
+                  </ul>
+                </div>
+
+                <div className="flex items-center justify-end gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setBanTarget(null)}
+                    className="px-3.5 py-2 rounded-xl bg-[#182032] border border-[#2A3754] text-xs font-semibold text-slate-300 cursor-pointer"
+                  >
+                    返回
+                  </button>
+                  <button
+                    type="button"
+                    disabled={submittingBan}
+                    onClick={handleConfirmBan}
+                    className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-xs font-extrabold text-white shadow-lg shadow-rose-600/25 inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Ban className="w-3.5 h-3.5" />
+                    {submittingBan ? "执行封禁中..." : "确认立即封禁并切断业务"}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Filter & Search + Manual Top-up */}
+            <div className="grid grid-cols-1 xl:grid-cols-12 gap-3.5">
+              <div className="xl:col-span-7 rounded-2xl bg-[#111725] border border-[#1E273B] p-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-1.5">
+                  {(
+                    [
+                      ["all", `全部 (${totalMembers})`],
+                      ["active", `正常 (${activeMembers})`],
+                      ["suspended", `已封禁 (${bannedMembers})`],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setMemberStatusFilter(key)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+                        memberStatusFilter === key
+                          ? "bg-indigo-600 text-white"
+                          : "bg-[#0B0F1A] text-slate-400 hover:text-slate-200 border border-[#1E273B]"
+                      }`}
+                    >
+                      {label}
+                    </button>
                   ))}
-                </tbody>
-              </table>
+                </div>
+                <div className="relative flex-1 min-w-[210px]">
+                  <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={memberSearch}
+                    onChange={(e) => setMemberSearch(e.target.value)}
+                    placeholder="搜索邮箱 / ID / 邀请码 / 封禁原因..."
+                    className="w-full pl-8 pr-3 py-1.5 rounded-xl bg-[#0B0F1A] border border-[#24304A] text-xs text-white focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+              </div>
+
+              <form
+                onSubmit={handleAdminTopup}
+                className="xl:col-span-5 rounded-2xl bg-[#111725] border border-[#1E273B] p-4 flex flex-wrap items-center gap-2"
+              >
+                <input
+                  type="text"
+                  inputMode="email"
+                  required
+                  value={topupEmail}
+                  onChange={(e) => setTopupEmail(e.target.value)}
+                  placeholder="站长人工充值目标邮箱"
+                  className="flex-1 min-w-[160px] rounded-xl bg-[#0B0F1A] border border-[#24304A] px-3 py-1.5 text-xs text-white"
+                />
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  required
+                  value={topupAmount}
+                  onChange={(e) => setTopupAmount(e.target.value)}
+                  className="w-24 rounded-xl bg-[#0B0F1A] border border-[#24304A] px-2.5 py-1.5 text-xs text-white font-mono"
+                />
+                <button
+                  type="submit"
+                  className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer"
+                >
+                  立即入账（含 5% 返利）
+                </button>
+              </form>
+            </div>
+
+            {/* Users Management Table */}
+            <div className="rounded-2xl bg-[#111725] border border-[#1E273B] p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-white">
+                  全站注册会员管控台（当前筛选 {filteredUsers.length} / 共 {totalMembers} 人）
+                </h3>
+                <span className="text-xs text-slate-400">
+                  唯一站长专享 · 所有封禁/解封/重置密码操作均自动记入安全审计日志
+                </span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left tabular-nums">
+                  <thead className="text-slate-400 border-b border-[#1E273B]">
+                    <tr>
+                      <th className="py-2 pr-3">会员账号 / 角色</th>
+                      <th className="py-2 pr-3">套餐</th>
+                      <th className="py-2 pr-3">可用 / 冻结 / 欠费</th>
+                      <th className="py-2 pr-3">活跃机器人</th>
+                      <th className="py-2 pr-3">2FA / 状态 & 违规记录</th>
+                      <th className="py-2 text-right">站长管控</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#1A2233]">
+                    {filteredUsers.map((u) => {
+                      const isSelfOrAdmin = u.id === user.id || u.role === "admin";
+                      const isBanned = u.status !== "active";
+                      return (
+                        <tr key={u.id} className={isBanned ? "bg-rose-950/15" : ""}>
+                          <td className="py-2.5 pr-3">
+                            <div className="font-semibold text-slate-100">{u.email}</div>
+                            <div className="text-[10px] text-slate-400 uppercase">
+                              {u.role === "admin" ? "站长" : "会员"} · 邀请码 {u.referral_code} ·{" "}
+                              {new Date(u.created_at).toLocaleString()}
+                            </div>
+                          </td>
+                          <td className="py-2.5 pr-3">
+                            <select
+                              value={u.plan_tier}
+                              onChange={(e) =>
+                                handleChangeUserPlan(u.id, e.target.value as "free" | "pro" | "vip")
+                              }
+                              className="bg-[#0B0F1A] border border-[#25314B] rounded-lg px-2 py-1 text-xs font-bold uppercase text-indigo-300"
+                            >
+                              <option value="free">FREE</option>
+                              <option value="pro">PRO</option>
+                              <option value="vip">VIP</option>
+                            </select>
+                          </td>
+                          <td className="py-2.5 pr-3 font-mono">
+                            <span className="text-emerald-300">
+                              {Number(u.available_credits).toFixed(2)}
+                            </span>{" "}
+                            / <span className="text-slate-400">{Number(u.frozen_credits).toFixed(2)}</span> /{" "}
+                            <span className="text-amber-300">
+                              {Number(u.fee_shortfall_credits || 0).toFixed(2)}
+                            </span>
+                          </td>
+                          <td className="py-2.5 pr-3 font-mono">{u.active_bots}</td>
+                          <td className="py-2.5 pr-3">
+                            <div className="flex flex-wrap items-center gap-1">
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                  u.is_2fa_enabled
+                                    ? "bg-emerald-500/20 text-emerald-300"
+                                    : "bg-slate-700 text-slate-400"
+                                }`}
+                              >
+                                {u.is_2fa_enabled ? "2FA ON" : "NO 2FA"}
+                              </span>
+                              {isBanned ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/40 text-[11px] font-bold">
+                                  <Ban className="w-3 h-3" />
+                                  已封禁
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[11px] font-bold">
+                                  <CheckCircle2 className="w-3 h-3" />
+                                  正常
+                                </span>
+                              )}
+                            </div>
+                            {isBanned && u.ban_reason && (
+                              <div className="text-[11px] text-rose-300/90 mt-1 max-w-xs">
+                                原因：{u.ban_reason}
+                                {u.banned_at && (
+                                  <span className="text-slate-500 ml-1">
+                                    ({new Date(u.banned_at).toLocaleString()})
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2.5 text-right space-x-1.5 whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => setTopupEmail(u.email)}
+                              className="px-2.5 py-1 rounded-lg font-bold cursor-pointer bg-indigo-600/20 text-indigo-300 hover:bg-indigo-600/35"
+                            >
+                              充值
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleAdminResetPassword(u)}
+                              className="px-2.5 py-1 rounded-lg font-bold cursor-pointer bg-amber-500/20 text-amber-300 hover:bg-amber-500/35"
+                            >
+                              重置密码
+                            </button>
+                            {isSelfOrAdmin ? (
+                              <span className="px-2.5 py-1 rounded-lg bg-slate-800/80 text-slate-400 text-[11px]">
+                                站长本号（防误封）
+                              </span>
+                            ) : isBanned ? (
+                              <button
+                                type="button"
+                                onClick={() => handleUnbanUser(u)}
+                                className="px-2.5 py-1 rounded-lg font-bold cursor-pointer bg-emerald-600 hover:bg-emerald-500 text-white"
+                              >
+                                解封恢复
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => openBanDrawer(u)}
+                                className="px-2.5 py-1 rounded-lg font-bold cursor-pointer bg-rose-600 hover:bg-rose-500 text-white inline-flex items-center gap-1"
+                              >
+                                <Ban className="w-3 h-3" />
+                                封禁账号
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {filteredUsers.length === 0 && (
+                      <tr>
+                        <td colSpan={6} className="py-6 text-center text-slate-500">
+                          暂无符合当前筛选条件的会员记录
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* Live Fee Policy Editor */}
+            <div className="rounded-2xl bg-[#111725] border border-[#1E273B] p-5 space-y-3">
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <Settings className="w-4 h-4 text-amber-400" />
+                套餐费率与风控红线实时热更新（FeePolicy）
+              </h3>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                {policies.map((p) => {
+                  const d = policyDrafts[p.plan_tier];
+                  if (!d) return null;
+                  return (
+                    <div
+                      key={p.plan_tier}
+                      className="rounded-xl bg-[#0C101B] border border-[#222C42] p-4 space-y-2.5 text-xs"
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-extrabold uppercase text-amber-300">{p.plan_tier} 档位</span>
+                        <button
+                          onClick={() => handleSavePolicy(p.plan_tier)}
+                          className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-bold cursor-pointer"
+                        >
+                          保存生效
+                        </button>
+                      </div>
+                      <label className="block">
+                        <span className="text-slate-400">平台抽佣 (bps，10 = 0.1%)</span>
+                        <input
+                          value={d.commission_bps}
+                          onChange={(e) =>
+                            setPolicyDrafts((prev) => ({
+                              ...prev,
+                              [p.plan_tier]: { ...d, commission_bps: e.target.value },
+                            }))
+                          }
+                          className="mt-1 w-full rounded-lg bg-[#141B2D] border border-[#27334E] px-2.5 py-1.5 text-white font-mono"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="text-slate-400">低余额自动切只减仓阈值 (Cr)</span>
+                        <input
+                          value={d.reduce_only_threshold}
+                          onChange={(e) =>
+                            setPolicyDrafts((prev) => ({
+                              ...prev,
+                              [p.plan_tier]: { ...d, reduce_only_threshold: e.target.value },
+                            }))
+                          }
+                          className="mt-1 w-full rounded-lg bg-[#141B2D] border border-[#27334E] px-2.5 py-1.5 text-white font-mono"
+                        />
+                      </label>
+                      <div className="grid grid-cols-2 gap-2">
+                        <label className="block">
+                          <span className="text-slate-400">最大并发机器人</span>
+                          <input
+                            type="number"
+                            value={d.max_active_bots}
+                            onChange={(e) =>
+                              setPolicyDrafts((prev) => ({
+                                ...prev,
+                                [p.plan_tier]: { ...d, max_active_bots: Number(e.target.value) },
+                              }))
+                            }
+                            className="mt-1 w-full rounded-lg bg-[#141B2D] border border-[#27334E] px-2.5 py-1.5 text-white font-mono"
+                          />
+                        </label>
+                        <label className="block">
+                          <span className="text-slate-400">每日 AI 限额</span>
+                          <input
+                            type="number"
+                            value={d.max_llm_calls_day}
+                            onChange={(e) =>
+                              setPolicyDrafts((prev) => ({
+                                ...prev,
+                                [p.plan_tier]: { ...d, max_llm_calls_day: Number(e.target.value) },
+                              }))
+                            }
+                            className="mt-1 w-full rounded-lg bg-[#141B2D] border border-[#27334E] px-2.5 py-1.5 text-white font-mono"
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* TAB 4: Unmatched Chain Tx Claim Desk & Support Tickets */}
       {tab === "ops" && (

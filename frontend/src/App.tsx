@@ -12,7 +12,6 @@ import {
   Send,
   Shield,
   Sparkles,
-  Users,
   Wallet,
   Zap,
 } from "lucide-react";
@@ -49,7 +48,6 @@ import { AuthPage } from "./pages/AuthPage";
 import { BacktestAiPage } from "./pages/BacktestAiPage";
 import { BillingVaultPage } from "./pages/BillingVaultPage";
 import { LiveMonitorPage } from "./pages/LiveMonitorPage";
-import { MembersManagePage } from "./pages/MembersManagePage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { ReferralPage } from "./pages/ReferralPage";
 import { SecurityAdminPage } from "./pages/SecurityAdminPage";
@@ -58,7 +56,6 @@ import { TutorialPage } from "./pages/TutorialPage";
 
 type PageKey =
   | "overview"
-  | "members"
   | "admin"
   | "strategy"
   | "monitor"
@@ -77,7 +74,7 @@ function resolveInitialRoute(): { page: PageKey; adminTab: AdminTabKey } {
     ? (rawTab as AdminTabKey)
     : "finance";
   if (path.startsWith("/members") || params.get("page") === "members") {
-    return { page: "members", adminTab };
+    return { page: "admin", adminTab: "users" };
   }
   if (path.startsWith("/admin") || params.get("page") === "admin") {
     return { page: "admin", adminTab };
@@ -94,9 +91,7 @@ function AppShell() {
   const [adminTab, setAdminTab] = useState<AdminTabKey>(initialRoute.adminTab);
   const setPage = useCallback((next: PageKey, nextAdminTab?: AdminTabKey) => {
     setPageState(next);
-    if (next === "members") {
-      window.history.replaceState(null, "", "/members");
-    } else if (next === "admin") {
+    if (next === "admin") {
       const targetTab = nextAdminTab || "finance";
       if (nextAdminTab) setAdminTab(nextAdminTab);
       window.history.replaceState(null, "", `/admin?tab=${targetTab}`);
@@ -329,12 +324,6 @@ function AppShell() {
     { id: "overview", label: t("navOverview"), icon: <LayoutDashboard className="w-4 h-4" /> },
     ...(user.role === "admin"
       ? [
-          {
-            id: "members" as PageKey,
-            label: "会员管理",
-            icon: <Users className="w-4 h-4 text-indigo-300" />,
-            badge: "站长",
-          },
           {
             id: "admin" as PageKey,
             label: "站长管控台",
@@ -657,10 +646,6 @@ function AppShell() {
               onNavigate={(p) => setPage(p)}
               onToast={showToast}
             />
-          )}
-
-          {page === "members" && user.role === "admin" && (
-            <MembersManagePage user={user} onRefresh={refreshData} onToast={showToast} />
           )}
 
           {page === "admin" && (

@@ -27,6 +27,14 @@ import {
   type SubscriptionPlanOption,
 } from "../lib/api";
 
+function formatExactUsdt(raw: string | number): string {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return "0.00";
+  const fixed6 = num.toFixed(6).replace(/0+$/, "");
+  const [intPart, decPart = ""] = fixed6.split(".");
+  return `${intPart}.${decPart.padEnd(2, "0")}`;
+}
+
 export function BillingVaultPage({
   creditAccount,
   ledger,
@@ -63,6 +71,7 @@ export function BillingVaultPage({
   const [creatingDeposit, setCreatingDeposit] = useState(false);
   const [pollingDeposit, setPollingDeposit] = useState(false);
   const [activeDeposit, setActiveDeposit] = useState<DepositOrder | null>(null);
+  const [notifiedPaidId, setNotifiedPaidId] = useState<string | null>(null);
   const [appealTxHash, setAppealTxHash] = useState("");
   const [nowMs, setNowMs] = useState(Date.now());
 
@@ -76,9 +85,23 @@ export function BillingVaultPage({
   }, []);
 
   const currentPending =
-    depositOrders.find((o) => o.id === activeDeposit?.id) ||
+    depositOrders.find((o) => o.id === activeDeposit?.id && o.status === "pending") ||
     depositOrders.find((o) => o.status === "pending") ||
     null;
+
+  const recentPaidActive = activeDeposit
+    ? depositOrders.find((o) => o.id === activeDeposit.id && o.status === "paid") || null
+    : null;
+
+  useEffect(() => {
+    if (recentPaidActive && recentPaidActive.id !== notifiedPaidId) {
+      setNotifiedPaidId(recentPaidActive.id);
+      onToast(
+        `充值已自动到账 +${formatExactUsdt(recentPaidActive.pay_amount)} Credits！`,
+        "ok"
+      );
+    }
+  }, [recentPaidActive, notifiedPaidId, onToast]);
 
   const whitelistIp =
     depositConfig?.public_egress_ip || window.location.hostname || "127.0.0.1";
@@ -100,7 +123,7 @@ export function BillingVaultPage({
     try {
       const order = await api.createDepositOrder(depositAmt);
       setActiveDeposit(order);
-      onToast(`专属收款单已生成！请精确转账 ${Number(order.pay_amount).toFixed(2)} USDT`, "ok");
+      onToast(`专属收款单已生成！请精确转账 ${formatExactUsdt(order.pay_amount)} USDT`, "ok");
       await onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Create deposit failed", "err");
@@ -329,12 +352,12 @@ export function BillingVaultPage({
 
                     <div className="flex items-center gap-2">
                       <span className="text-2xl font-extrabold tabular-nums text-amber-400">
-                        {Number(currentPending.pay_amount).toFixed(2)} USDT
+                        {formatExactUsdt(currentPending.pay_amount)} USDT
                       </span>
                       <button
                         type="button"
                         onClick={() =>
-                          copyText(Number(currentPending.pay_amount).toFixed(2), "精确金额已复制")
+                          copyText(formatExactUsdt(currentPending.pay_amount), "精确金额已复制")
                         }
                         className="px-2.5 py-1 rounded-lg bg-amber-500/20 text-amber-300 font-semibold cursor-pointer"
                       >
@@ -359,8 +382,8 @@ export function BillingVaultPage({
                       <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                       <span>
                         若从交易所提币（扣 1U 提币费），请填{" "}
-                        <b>{(Number(currentPending.pay_amount) + 1).toFixed(2)}</b>，确保实际到账{" "}
-                        <b>{Number(currentPending.pay_amount).toFixed(2)} USDT</b>。
+                        <b>{formatExactUsdt(Number(currentPending.pay_amount) + 1)}</b>，确保实际到账{" "}
+                        <b>{formatExactUsdt(currentPending.pay_amount)} USDT</b>。
                       </span>
                     </div>
 
@@ -383,6 +406,21 @@ export function BillingVaultPage({
                   </div>
                 </div>
               )
+            ) : recentPaidActive ? (
+              <div className="rounded-2xl bg-emerald-950/35 border border-emerald-500/50 p-5 space-y-2 text-xs">
+                <div className="text-sm font-extrabold text-emerald-300 flex items-center gap-2">
+                  <Check className="w-4 h-4 text-emerald-400" />
+                  链上充值已自动确认入账 +{formatExactUsdt(recentPaidActive.pay_amount)} Credits！
+                </div>
+                <div className="text-slate-300">
+                  已按 1 USDT = 1 Credit 全额计入您的燃料费余额（含小数尾数），不可变复式账本已同步落盘。
+                </div>
+                {recentPaidActive.tx_hash && (
+                  <div className="font-mono text-[11px] text-slate-400 break-all">
+                    TxHash: {recentPaidActive.tx_hash}
+                  </div>
+                )}
+              </div>
             ) : (
               <div className="rounded-2xl bg-[#0b0e14] border border-dashed border-[#24304a] p-5 flex flex-col sm:flex-row items-center gap-4">
                 <div className="bg-white p-2 rounded-xl shrink-0">

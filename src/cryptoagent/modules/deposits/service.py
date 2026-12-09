@@ -348,7 +348,10 @@ async def fetch_trongrid_usdt_transfers(
         if http_client is not None:
             await _run_pages(http_client)
         else:
-            async with httpx.AsyncClient(timeout=12.0, follow_redirects=False) as client:
+            proxy_url = settings.ccxt_proxy_url.strip() or None
+            async with httpx.AsyncClient(
+                timeout=12.0, follow_redirects=False, proxy=proxy_url
+            ) as client:
                 await _run_pages(client)
     except Exception as exc:
         logger.info("TronGrid poll skipped (%s): %s", settings.tron_network, type(exc).__name__)
