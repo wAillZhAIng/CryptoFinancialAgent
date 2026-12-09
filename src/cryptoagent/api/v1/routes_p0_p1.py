@@ -22,7 +22,6 @@ from cryptoagent.api.deps import (
     require_admin,
 )
 from cryptoagent.api.v1.schemas import FlexibleEmail
-from cryptoagent.core.security import hash_password
 from cryptoagent.models.tables import (
     BotInstance,
     CreditAccount,
@@ -95,10 +94,6 @@ class AdminUserStatusReq(BaseModel):
 
 class AdminUserPlanReq(BaseModel):
     plan_tier: str = Field(pattern="^(free|pro|vip)$")
-
-
-class AdminResetPasswordReq(BaseModel):
-    new_password: str = Field(min_length=8, max_length=128)
 
 
 class AdminResolveUnmatchedReq(BaseModel):
@@ -709,49 +704,6 @@ async def admin_set_user_plan(
     )
     await db.commit()
     return {"user_id": str(target.id), "plan_tier": target.plan_tier}
-
-
-@router.post("/admin/users/{user_id}/reset-password")
-async def admin_reset_user_password(
-    user_id: uuid.UUID,
-    body: AdminResetPasswordReq,
-    request: Request,
-    admin: User = Depends(require_admin),
-    db: AsyncSession = Depends(get_db),
-) -> dict[str, str]:
-    """Allow admin to reset a user's password directly (no SMTP email code required)."""
-    target = await db.scalar(select(User).where(User.id == user_id))
-    if target is None:
-        raise HTTPException(
-            status_code=404, detail={"code": "user_not_found", "message": "Not found"}
-        )
-    now = datetime.now(UTC)
-    target.password_hash = hash_password(body.new_password)
-    await db.execute(
-        update(RefreshToken)
-        .where(RefreshToken.user_id == target.id, RefreshToken.revoked_at.is_(None))
-        .values(revoked_at=now)
-    )
-    ip = get_client_ip(request)
-    # Emit target password_reset audit event so live access JWTs are revoked immediately
-    await record_audit_log(
-        db,
-        user_id=target.id,
-        action="password_reset",
-        resource=f"user:{target.id}",
-        ip_addr=ip,
-        metadata={"reset_by_admin": str(admin.id)},
-    )
-    await record_audit_log(
-        db,
-        user_id=admin.id,
-        action="admin_reset_user_password",
-        resource=f"user:{target.id}",
-        ip_addr=ip,
-        metadata={"target_email": target.email},
-    )
-    await db.commit()
-    return {"user_id": str(target.id), "status": "password_updated"}
 
 
 @router.get("/admin/deposits/unmatched")

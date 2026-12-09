@@ -199,7 +199,7 @@ export function AuthPage({
 
             {mode === "login" && (
               <p className="text-[11px] text-slate-500 text-center pt-1">
-                忘记密码？请联系官方 Telegram 客服{" "}
+                账号遇到问题？请联系官方 Telegram 客服{" "}
                 <a
                   href={SUPPORT_TELEGRAM_URL}
                   target="_blank"
@@ -207,8 +207,7 @@ export function AuthPage({
                   className="text-indigo-400 hover:text-indigo-300 underline"
                 >
                   @{SUPPORT_TELEGRAM_HANDLE}
-                </a>{" "}
-                核验重置
+                </a>
               </p>
             )}
           </form>

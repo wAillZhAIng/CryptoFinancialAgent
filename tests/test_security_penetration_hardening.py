@@ -336,7 +336,7 @@ async def test_mainnet_sandbox_gate_blocks_real_orders_until_unlocked(tmp_path: 
 
 
 @pytest.mark.asyncio
-async def test_flexible_any_email_registration_no_verification_and_admin_reset(
+async def test_flexible_any_email_registration_no_verification(
     tmp_path: Path,
 ) -> None:
     """Any syntactically valid email registers directly without email verification codes."""
@@ -386,40 +386,25 @@ async def test_flexible_any_email_registration_no_verification_and_admin_reset(
                 json={"email": "admin-owner@sandbox.local", "password": "Password123!"},
             )
             assert admin_login.status_code == 200
-            admin_hdr = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
 
             user_login = await client.post(
                 "/api/v1/auth/login",
                 json={"email": "trader01@my-custom-box", "password": "Password123!"},
             )
             assert user_login.status_code == 200
-            old_user_hdr = {"Authorization": f"Bearer {user_login.json()['access_token']}"}
-
-            # 4. Regular user cannot call admin password reset
-            forbid = await client.post(
-                f"/api/v1/admin/users/{created_ids['12345678@qq.com']}/reset-password",
-                headers=old_user_hdr,
-                json={"new_password": "NewPassword456!"},
+            me_res = await client.get(
+                "/api/v1/auth/me",
+                headers={"Authorization": f"Bearer {user_login.json()['access_token']}"},
             )
-            assert forbid.status_code == 403
+            assert me_res.status_code == 200
 
-            # 5. Admin resets user password -> old JWT revoked immediately, new password logs in
-            reset = await client.post(
+            # 4. Admin reset-password endpoint is removed to prevent accidental clicks
+            no_reset = await client.post(
                 f"/api/v1/admin/users/{created_ids['trader01@my-custom-box']}/reset-password",
-                headers=admin_hdr,
+                headers={"Authorization": f"Bearer {admin_login.json()['access_token']}"},
                 json={"new_password": "ResetByAdmin999!"},
             )
-            assert reset.status_code == 200
-
-            stale = await client.get("/api/v1/auth/me", headers=old_user_hdr)
-            assert stale.status_code == 401
-            assert stale.json()["detail"]["code"] == "token_revoked"
-
-            new_login = await client.post(
-                "/api/v1/auth/login",
-                json={"email": "trader01@my-custom-box", "password": "ResetByAdmin999!"},
-            )
-            assert new_login.status_code == 200
+            assert no_reset.status_code in (404, 405)
 
 
 @pytest.mark.asyncio

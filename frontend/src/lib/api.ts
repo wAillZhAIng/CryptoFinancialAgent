@@ -941,11 +941,6 @@ export const api = {
     return apiRequest<AdminAuditLogItem[]>(`/admin/audit-logs?${qs.toString()}`);
   },
   adminRefreshAiRegime: () => apiRequest<AiRegimeSnapshot>("/admin/ai/refresh-regime", { method: "POST" }),
-  adminResetUserPassword: (userId: string, new_password: string) =>
-    apiRequest<{ user_id: string; status: string }>(`/admin/users/${userId}/reset-password`, {
-      method: "POST",
-      body: JSON.stringify({ new_password }),
-    }),
   adminSimulateChainTx: (amount: string) =>
     apiRequest<{
       tx_hash: string;

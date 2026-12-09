@@ -310,22 +310,6 @@ export function AdminConsolePage({
     }
   }
 
-  async function handleAdminResetPassword(u: AdminUserDetail) {
-    const newPwd = window.prompt(`为 ${u.email} 设置新密码（至少 8 位）：`);
-    if (!newPwd) return;
-    if (newPwd.length < 8) {
-      onToast("新密码至少需要 8 位字符", "err");
-      return;
-    }
-    try {
-      await api.adminResetUserPassword(u.id, newPwd);
-      onToast(`已重置 ${u.email} 的密码，并强制失效其旧登录会话`, "ok");
-      await loadAll();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "重置密码失败", "err");
-    }
-  }
-
   async function handleResolveUnmatched(txId: number) {
     const email = (claimEmails[txId] || "").trim();
     if (!email) {
@@ -1018,7 +1002,7 @@ export function AdminConsolePage({
                   全站注册会员管控台（当前筛选 {filteredUsers.length} / 共 {totalMembers} 人）
                 </h3>
                 <span className="text-xs text-slate-400">
-                  唯一站长专享 · 所有封禁/解封/重置密码操作均自动记入安全审计日志
+                  唯一站长专享 · 所有封禁/解封操作均自动记入安全审计日志
                 </span>
               </div>
               <div className="overflow-x-auto">
@@ -1110,13 +1094,6 @@ export function AdminConsolePage({
                               className="px-2.5 py-1 rounded-lg font-bold cursor-pointer bg-indigo-600/20 text-indigo-300 hover:bg-indigo-600/35"
                             >
                               充值
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleAdminResetPassword(u)}
-                              className="px-2.5 py-1 rounded-lg font-bold cursor-pointer bg-amber-500/20 text-amber-300 hover:bg-amber-500/35"
-                            >
-                              重置密码
                             </button>
                             {isSelfOrAdmin ? (
                               <span className="px-2.5 py-1 rounded-lg bg-slate-800/80 text-slate-400 text-[11px]">
