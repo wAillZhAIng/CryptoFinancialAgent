@@ -20,8 +20,11 @@ from cryptoagent.api.deps import (
     get_db,
     require_admin,
 )
+from cryptoagent.core.config import assert_safe_outbound_url
 from cryptoagent.models.tables import (
+    AiEngineConfig,
     AiRegimeSnapshot,
+    AiThoughtLog,
     AuditLog,
     BotInstance,
     DepositOrder,
@@ -32,6 +35,12 @@ from cryptoagent.models.tables import (
     SupportTicket,
     UnmatchedChainTx,
     User,
+)
+from cryptoagent.modules.ai_brain.llm_client import (
+    OpenAICompatClient,
+    mask_api_key,
+    normalize_openai_base_url,
+    resolve_llm_client,
 )
 from cryptoagent.modules.ai_brain.regime import refresh_global_regime
 from cryptoagent.modules.billing.trial_balance import compute_trial_balance
@@ -610,4 +619,284 @@ async def admin_refresh_ai_regime(
         "model_name": snap.model_name,
         "summary": snap.summary,
         "created_at": snap.created_at.isoformat(),
+    }
+
+
+class AdminAiConfigUpdateReq(BaseModel):
+    enabled: bool = True
+    base_url: str = Field(default="https://nblol.cc/v1", min_length=8, max_length=255)
+    api_key: str | None = Field(default=None, max_length=512)
+    clear_api_key: bool = False
+    model_name: str = Field(default="gpt-4o-mini", min_length=2, max_length=128)
+    vet_timeout_seconds: Decimal = Field(default=Decimal("4.50"), ge=Decimal("1.5"), le=Decimal("20.0"))
+    pre_trade_vet_enabled: bool = True
+
+
+class AdminAiConfigTestReq(BaseModel):
+    base_url: str | None = Field(default=None, max_length=255)
+    api_key: str | None = Field(default=None, max_length=512)
+    model_name: str | None = Field(default=None, max_length=128)
+
+
+async def _serialize_admin_ai_config(
+    db: AsyncSession, container: AppContainer, row: AiEngineConfig | None
+) -> dict[str, Any]:
+    since_24h = datetime.now(UTC) - timedelta(hours=24)
+    total_24h = int(
+        (
+            await db.scalar(
+                select(func.count())
+                .select_from(AiThoughtLog)
+                .where(AiThoughtLog.created_at >= since_24h)
+            )
+        )
+        or 0
+    )
+    cloud_24h = int(
+        (
+            await db.scalar(
+                select(func.count())
+                .select_from(AiThoughtLog)
+                .where(
+                    AiThoughtLog.created_at >= since_24h,
+                    AiThoughtLog.provider == "cloud_llm",
+                )
+            )
+        )
+        or 0
+    )
+    veto_24h = int(
+        (
+            await db.scalar(
+                select(func.count())
+                .select_from(AiThoughtLog)
+                .where(
+                    AiThoughtLog.created_at >= since_24h,
+                    AiThoughtLog.verdict == "VETO",
+                )
+            )
+        )
+        or 0
+    )
+    scale_24h = int(
+        (
+            await db.scalar(
+                select(func.count())
+                .select_from(AiThoughtLog)
+                .where(
+                    AiThoughtLog.created_at >= since_24h,
+                    AiThoughtLog.verdict == "SCALE_DOWN",
+                )
+            )
+        )
+        or 0
+    )
+
+    env_key = container.settings.llm_api_key.strip()
+    if row is not None:
+        has_db_key = bool(row.api_key_enc)
+        has_key = has_db_key or bool(env_key)
+        masked = row.api_key_masked if has_db_key else (mask_api_key(env_key) if env_key else "")
+        source = (
+            "disabled"
+            if not row.enabled
+            else "db_encrypted"
+            if has_db_key
+            else "env_fallback"
+            if env_key
+            else "unconfigured"
+        )
+        return {
+            "enabled": bool(row.enabled),
+            "base_url": row.base_url,
+            "has_api_key": has_key,
+            "api_key_masked": masked or "",
+            "source": source,
+            "model_name": row.model_name,
+            "vet_timeout_seconds": str(row.vet_timeout_seconds),
+            "pre_trade_vet_enabled": bool(row.pre_trade_vet_enabled),
+            "last_test_status": row.last_test_status,
+            "last_test_latency_ms": row.last_test_latency_ms,
+            "last_test_message": row.last_test_message,
+            "last_tested_at": row.last_tested_at.isoformat() if row.last_tested_at else None,
+            "stats_24h": {
+                "total_thoughts": total_24h,
+                "cloud_llm_thoughts": cloud_24h,
+                "veto_count": veto_24h,
+                "scale_down_count": scale_24h,
+            },
+        }
+
+    default_base = (
+        "https://nblol.cc/v1"
+        if container.settings.llm_base_url == "https://api.openai.com/v1" and not env_key
+        else normalize_openai_base_url(container.settings.llm_base_url)
+    )
+    return {
+        "enabled": True,
+        "base_url": default_base,
+        "has_api_key": bool(env_key),
+        "api_key_masked": mask_api_key(env_key) if env_key else "",
+        "source": "env_fallback" if env_key else "unconfigured",
+        "model_name": container.settings.llm_model or "gpt-4o-mini",
+        "vet_timeout_seconds": "4.50",
+        "pre_trade_vet_enabled": True,
+        "last_test_status": None,
+        "last_test_latency_ms": None,
+        "last_test_message": None,
+        "last_tested_at": None,
+        "stats_24h": {
+            "total_thoughts": total_24h,
+            "cloud_llm_thoughts": cloud_24h,
+            "veto_count": veto_24h,
+            "scale_down_count": scale_24h,
+        },
+    }
+
+
+@router.get("/admin/ai-config")
+async def admin_get_ai_config(
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    row = await db.scalar(select(AiEngineConfig).where(AiEngineConfig.id == "primary"))
+    return await _serialize_admin_ai_config(db, container, row)
+
+
+@router.put("/admin/ai-config")
+async def admin_update_ai_config(
+    body: AdminAiConfigUpdateReq,
+    request: Request,
+    admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    clean_base = normalize_openai_base_url(body.base_url)
+    is_prod = container.settings.app_env.strip().lower() == "production"
+    try:
+        assert_safe_outbound_url(f"{clean_base}/chat/completions", is_production=is_prod)
+    except ValueError as err:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "unsafe_ai_base_url", "message": str(err)},
+        ) from err
+
+    row = await db.scalar(select(AiEngineConfig).where(AiEngineConfig.id == "primary"))
+    if row is None:
+        row = AiEngineConfig(id="primary")
+        db.add(row)
+
+    row.enabled = bool(body.enabled)
+    row.base_url = clean_base
+    row.model_name = body.model_name.strip()
+    row.vet_timeout_seconds = body.vet_timeout_seconds
+    row.pre_trade_vet_enabled = bool(body.pre_trade_vet_enabled)
+
+    key_action = "unchanged"
+    if body.clear_api_key:
+        row.api_key_enc = None
+        row.api_key_masked = None
+        key_action = "cleared"
+    elif body.api_key is not None and body.api_key.strip():
+        raw_key = body.api_key.strip()
+        row.api_key_enc = container.vault.encrypt_text(raw_key)
+        row.api_key_masked = mask_api_key(raw_key)
+        key_action = "rotated_encrypted"
+
+    await record_audit_log(
+        db,
+        user_id=admin.id,
+        action="admin_update_ai_config",
+        resource="ai_engine_config:primary",
+        ip_addr=get_client_ip(request),
+        metadata={
+            "enabled": row.enabled,
+            "base_url": row.base_url,
+            "model_name": row.model_name,
+            "pre_trade_vet_enabled": row.pre_trade_vet_enabled,
+            "vet_timeout_seconds": str(row.vet_timeout_seconds),
+            "key_action": key_action,
+            "api_key_masked": row.api_key_masked or "",
+        },
+    )
+    await db.commit()
+    await db.refresh(row)
+    return await _serialize_admin_ai_config(db, container, row)
+
+
+@router.post("/admin/ai-config/test")
+async def admin_test_ai_config(
+    body: AdminAiConfigTestReq,
+    request: Request,
+    admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    row = await db.scalar(select(AiEngineConfig).where(AiEngineConfig.id == "primary"))
+    resolved = await resolve_llm_client(db, container.settings, vault=container.vault)
+
+    draft_base = normalize_openai_base_url(body.base_url) if (body.base_url and body.base_url.strip()) else resolved.base_url
+    draft_model = body.model_name.strip() if (body.model_name and body.model_name.strip()) else resolved.model_name
+    is_prod = container.settings.app_env.strip().lower() == "production"
+    try:
+        assert_safe_outbound_url(f"{draft_base}/chat/completions", is_production=is_prod)
+    except ValueError as err:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "unsafe_ai_base_url", "message": str(err)},
+        ) from err
+
+    if body.api_key and body.api_key.strip():
+        test_client = OpenAICompatClient(
+            container.settings,
+            api_key=body.api_key.strip(),
+            base_url=draft_base,
+            model_name=draft_model,
+            timeout_seconds=8.0,
+        )
+    else:
+        # Use saved encrypted DB key (even if row.enabled is temporarily unchecked, let admin test it!)
+        saved_key = ""
+        if row is not None and row.api_key_enc:
+            saved_key = container.vault.decrypt_text(row.api_key_enc)
+        elif container.settings.llm_api_key.strip():
+            saved_key = container.settings.llm_api_key.strip()
+        test_client = OpenAICompatClient(
+            container.settings,
+            api_key=saved_key,
+            base_url=draft_base,
+            model_name=draft_model,
+            timeout_seconds=8.0,
+        )
+
+    ok, latency_ms, msg = await test_client.probe_connection()
+    now_utc = datetime.now(UTC)
+    if row is not None:
+        row.last_test_status = "ok" if ok else "error"
+        row.last_test_latency_ms = latency_ms
+        row.last_test_message = msg[:250]
+        row.last_tested_at = now_utc
+
+    await record_audit_log(
+        db,
+        user_id=admin.id,
+        action="admin_test_ai_config",
+        resource="ai_engine_config:primary",
+        ip_addr=get_client_ip(request),
+        metadata={
+            "ok": ok,
+            "latency_ms": latency_ms,
+            "base_url": draft_base,
+            "model_name": draft_model,
+        },
+    )
+    await db.commit()
+    return {
+        "ok": ok,
+        "latency_ms": latency_ms,
+        "base_url": draft_base,
+        "model_name": draft_model,
+        "message": msg,
+        "tested_at": now_utc.isoformat(),
     }

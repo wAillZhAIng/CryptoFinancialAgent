@@ -36,7 +36,17 @@ from cryptoagent.api.v1.schemas import (
     TriggerTickRequest,
 )
 from cryptoagent.core.config import GLOBAL_LIQUID_SYMBOLS
-from cryptoagent.models.tables import AuditLog, BotInstance, ExchangeAccount, Fill, Order, User
+from cryptoagent.models.tables import (
+    AiRegimeSnapshot,
+    AiThoughtLog,
+    AuditLog,
+    BotInstance,
+    ExchangeAccount,
+    Fill,
+    Order,
+    User,
+)
+from cryptoagent.modules.ai_brain.thought_engine import run_on_demand_bot_thought
 from cryptoagent.modules.backtest.engine import BacktestConfig, run_backtest_with_oos
 from cryptoagent.modules.billing.service import get_fee_policy
 from cryptoagent.modules.billing.subscriptions import (
@@ -118,6 +128,24 @@ async def list_strategies(
         return cached[1]
 
     specs: list[dict[str, Any]] = [
+        {
+            "name": "ai_strategist",
+            "title": "AI 自主择时组合主理人 (AI Strategist)",
+            "category": "Trend",
+            "description": (
+                "云端 AI 大脑实时感知多周期均线、RSI、ATR 与资金费率，自动在趋势动量、箱体网格、"
+                "超跌反转与分层定投之间切换武器并动态调参，开仓前经 AI 信号复核官过滤假突破。"
+            ),
+            "default_symbol": "BTC/USDT",
+            "default_timeframe": "1h",
+            "default_market_type": "perp",
+            "leverage": 2,
+            "default_params": {
+                "order_pct_equity": "20",
+                "order_qty": "0.005",
+                "step_pct": "0.015",
+            },
+        },
         {
             "name": "funding_carry",
             "title": "Delta-Neutral Funding Carry",
@@ -777,3 +805,77 @@ async def list_fills(
     )
     rows = list((await db.execute(stmt)).scalars().all())
     return [FillResponse.model_validate(f) for f in rows]
+
+
+def _serialize_thought_log(row: AiThoughtLog) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "bot_id": str(row.bot_id) if row.bot_id else None,
+        "order_id": str(row.order_id) if row.order_id else None,
+        "symbol": row.symbol,
+        "strategy_name": row.strategy_name,
+        "stage": row.stage,
+        "signal_side": row.signal_side,
+        "verdict": row.verdict,
+        "size_multiplier": str(row.size_multiplier),
+        "selected_sub_strategy": row.selected_sub_strategy,
+        "confidence": str(row.confidence),
+        "provider": row.provider,
+        "model_name": row.model_name,
+        "latency_ms": row.latency_ms,
+        "thought_zh": row.thought_zh,
+        "context_json": row.context_json or {},
+        "created_at": row.created_at.isoformat(),
+    }
+
+
+@router.get("/ai/thoughts")
+async def list_ai_thoughts(
+    bot_id: uuid.UUID | None = None,
+    limit: int = 30,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    stmt = select(AiThoughtLog).where(AiThoughtLog.user_id == user.id)
+    if bot_id is not None:
+        stmt = stmt.where(AiThoughtLog.bot_id == bot_id)
+    stmt = stmt.order_by(AiThoughtLog.id.desc()).limit(min(max(limit, 1), 100))
+    rows = list((await db.execute(stmt)).scalars().all())
+    return [_serialize_thought_log(r) for r in rows]
+
+
+@router.post("/bots/{bot_id}/ai-think", status_code=201)
+async def trigger_bot_ai_think(
+    bot_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    if container.settings.enable_background_loop and container.settings.app_env != "test":
+        await container.rate_limiter.check(
+            f"ai_think_manual:{user.id}", max_requests=3, window_seconds=15
+        )
+    bot = await db.scalar(
+        select(BotInstance).where(BotInstance.id == bot_id, BotInstance.user_id == user.id)
+    )
+    if bot is None:
+        raise HTTPException(
+            status_code=404, detail={"code": "bot_not_found", "message": "Not found"}
+        )
+    mark_price = container.market_hub.get_price(bot.symbol)
+    pos_qty = await container.execution_engine._compute_bot_fill_position(db, bot)
+    latest_regime = await db.scalar(
+        select(AiRegimeSnapshot).order_by(AiRegimeSnapshot.id.desc()).limit(1)
+    )
+    row = await run_on_demand_bot_thought(
+        db,
+        settings=container.settings,
+        vault=container.vault,
+        market_hub=container.market_hub,
+        user=user,
+        bot=bot,
+        mark_price=mark_price,
+        position_qty=pos_qty,
+        macro_regime=latest_regime,
+    )
+    return _serialize_thought_log(row)

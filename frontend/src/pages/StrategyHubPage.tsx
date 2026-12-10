@@ -235,7 +235,11 @@ export function StrategyHubPage({
                             : "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
                       }`}
                     >
-                      {item.required_tier === "vip" ? (
+                      {item.name === "ai_strategist" ? (
+                        <>
+                          <Sparkles className="w-3 h-3" /> PRO · AI 真思考主理人
+                        </>
+                      ) : item.required_tier === "vip" ? (
                         <>
                           <Crown className="w-3 h-3" /> VIP 期现套利独占
                         </>

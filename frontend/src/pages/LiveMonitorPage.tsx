@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
-import { OctagonX, Pause, Play, RefreshCw, ShieldAlert } from "lucide-react";
+import { Brain, OctagonX, Pause, Play, RefreshCw, ShieldAlert, Sparkles } from "lucide-react";
 import { StatusBadge } from "../components/StatusBadge";
 import { TradingChart } from "../components/TradingChart";
 import { useI18n } from "../i18n/translations";
 import {
   api,
+  type AiThoughtLogItem,
   type BotInstance,
   type BotPosition,
   type Candle,
@@ -41,8 +42,10 @@ export function LiveMonitorPage({
 
   const [candles, setCandles] = useState<Candle[]>([]);
   const [position, setPosition] = useState<BotPosition | null>(null);
-  const [bottomTab, setBottomTab] = useState<"orders" | "ledger">("orders");
+  const [thoughts, setThoughts] = useState<AiThoughtLogItem[]>([]);
+  const [bottomTab, setBottomTab] = useState<"orders" | "thoughts" | "ledger">("orders");
   const [busy, setBusy] = useState(false);
+  const [thinkingBusy, setThinkingBusy] = useState(false);
 
   const symbol = bot?.symbol || "BTC/USDT";
 
@@ -50,8 +53,14 @@ export function LiveMonitorPage({
     let active = true;
     async function load() {
       try {
-        const c = await api.candles(symbol, 96);
-        if (active) setCandles(c);
+        const [c, th] = await Promise.all([
+          api.candles(symbol, 96),
+          api.listAiThoughts(bot?.id, 25),
+        ]);
+        if (active) {
+          setCandles(c);
+          setThoughts(th);
+        }
         if (bot) {
           const p = await api.botPosition(bot.id);
           if (active) setPosition(p);
@@ -67,6 +76,24 @@ export function LiveMonitorPage({
       clearInterval(timer);
     };
   }, [symbol, bot?.id, orders.length]);
+
+  async function handleAskAiNow() {
+    if (!bot) return;
+    setThinkingBusy(true);
+    try {
+      const item = await api.triggerBotAiThink(bot.id);
+      setThoughts((prev) => [item, ...prev.filter((x) => x.id !== item.id)]);
+      onToast(
+        `AI 盘面推演完成 (${item.provider === "cloud_llm" ? item.model_name : "量化多因子推理"} · ${item.latency_ms}ms)`,
+        "ok"
+      );
+      await onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "AI 推演失败", "err");
+    } finally {
+      setThinkingBusy(false);
+    }
+  }
 
   async function trigger(side: "buy" | "sell") {
     if (!bot) return;
@@ -143,6 +170,47 @@ export function LiveMonitorPage({
   const thresh = Number(creditAccount?.reduce_only_threshold || 5);
   const watermarkPct = Math.min(100, Math.max(4, (avail / Math.max(thresh * 3, 1)) * 100));
   const botOrders = bot ? orders.filter((o) => o.bot_id === bot.id) : orders;
+  const activeSubTitle = String(
+    (bot?.params_json as Record<string, unknown> | undefined)?._ai_active_sub_title_zh ||
+      (bot?.params_json as Record<string, unknown> | undefined)?._ai_active_sub_strategy ||
+      ""
+  );
+
+  function verdictBadge(v: string, mult: string) {
+    if (v === "VETO") {
+      return (
+        <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/35">
+          VETO · 一票否决
+        </span>
+      );
+    }
+    if (v === "SCALE_DOWN") {
+      return (
+        <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/35">
+          SCALE DOWN · {(Number(mult) * 100).toFixed(0)}% 仓位
+        </span>
+      );
+    }
+    if (v === "SWITCH_STRATEGY") {
+      return (
+        <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-cyan-500/20 text-cyan-300 border border-cyan-500/35">
+          AI 动态切武器
+        </span>
+      );
+    }
+    if (v === "HOLD_WAIT") {
+      return (
+        <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-700/60 text-slate-300 border border-slate-600/50">
+          HOLD · 观望等待
+        </span>
+      );
+    }
+    return (
+      <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/35">
+        APPROVE · 放行
+      </span>
+    );
+  }
 
   return (
     /* Scheme A: High-density institutional trading terminal */
@@ -175,11 +243,25 @@ export function LiveMonitorPage({
               {bot.market_type.toUpperCase()} · TF {bot.timeframe || "15m"}
             </span>
           )}
+          {bot?.strategy_name === "ai_strategist" && (
+            <span className="text-[11px] font-bold px-2.5 py-1 rounded-md bg-cyan-500/15 border border-cyan-500/35 text-cyan-300 inline-flex items-center gap-1">
+              <Sparkles className="w-3 h-3" />
+              AI 当前子武器：{activeSubTitle || "自动择时中"}
+            </span>
+          )}
           {bot && <StatusBadge value={bot.state} />}
         </div>
 
         {bot && (
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              disabled={thinkingBusy}
+              onClick={handleAskAiNow}
+              className="px-3 py-1.5 rounded-lg bg-cyan-600/25 hover:bg-cyan-600/40 border border-cyan-400/45 text-cyan-200 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <Brain className={`w-3.5 h-3.5 ${thinkingBusy ? "animate-pulse" : ""}`} />
+              {thinkingBusy ? "AI 思考中..." : "⚡ 让 AI 立即推演盘面"}
+            </button>
             <button
               disabled={busy}
               onClick={() => trigger("buy")}
@@ -304,6 +386,66 @@ export function LiveMonitorPage({
               </div>
             </div>
           </div>
+
+          {/* Live AI Thought Stream Sidebar Card */}
+          <div className="bg-[#0e131d] border border-cyan-500/30 rounded-xl p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-bold text-slate-100 flex items-center gap-1.5">
+                <Brain className="w-4 h-4 text-cyan-400" />
+                AI 实时思考与复核流
+              </h3>
+              {bot && (
+                <button
+                  type="button"
+                  disabled={thinkingBusy}
+                  onClick={handleAskAiNow}
+                  className="text-[11px] font-semibold text-cyan-300 hover:text-cyan-200 cursor-pointer disabled:opacity-50"
+                >
+                  {thinkingBusy ? "推理中..." : "立即推演 →"}
+                </button>
+              )}
+            </div>
+
+            {thoughts.length === 0 ? (
+              <div className="rounded-lg bg-[#0a0d12] border border-dashed border-[#222f46] p-3 text-[11px] text-slate-400 leading-relaxed">
+                当机器人触发开仓信号或切换策略时，AI 信号复核官的真实盘面推理将在此实时滚动；您也可以点击上方「⚡ 让 AI 立即推演盘面」立即查看当前盘面思考。
+              </div>
+            ) : (
+              <div className="space-y-2.5 max-h-[250px] overflow-y-auto pr-1">
+                {thoughts.slice(0, 5).map((th) => (
+                  <div
+                    key={th.id}
+                    className="rounded-lg bg-[#0a0d12] border border-[#1d273b] p-2.5 space-y-1.5 text-[11px]"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      {verdictBadge(th.verdict, th.size_multiplier)}
+                      <span
+                        className={`px-1.5 py-0.5 rounded font-mono text-[10px] ${
+                          th.provider === "cloud_llm"
+                            ? "bg-cyan-500/15 text-cyan-300 border border-cyan-500/30"
+                            : "bg-slate-800 text-slate-400"
+                        }`}
+                      >
+                        {th.provider === "cloud_llm" ? `☁️ ${th.model_name}` : "量化多因子推理"} ·{" "}
+                        {th.latency_ms}ms
+                      </span>
+                    </div>
+                    <p className="text-slate-200 leading-relaxed">{th.thought_zh}</p>
+                    <div className="flex items-center justify-between text-[10px] text-slate-500">
+                      <span>
+                        {th.stage === "PRE_TRADE_VET"
+                          ? "开仓前信号复核"
+                          : th.stage === "STRATEGIST_DISPATCH"
+                            ? `AI 主理人派发: ${th.selected_sub_strategy}`
+                            : "即时盘面深度推演"}
+                      </span>
+                      <span>{new Date(th.created_at).toLocaleTimeString()}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
@@ -313,6 +455,7 @@ export function LiveMonitorPage({
           {(
             [
               ["orders", t("tabOrders")],
+              ["thoughts", `🧠 AI 思考与复核记录 (${thoughts.length})`],
               ["ledger", t("tabLedger")],
             ] as const
           ).map(([id, label]) => (
@@ -366,6 +509,51 @@ export function LiveMonitorPage({
                 ))}
               </tbody>
             </table>
+          </div>
+        )}
+
+        {bottomTab === "thoughts" && (
+          <div className="space-y-2.5">
+            {thoughts.length === 0 ? (
+              <div className="text-xs text-slate-400 py-6 text-center">
+                暂无 AI 思考记录，点击右上角「⚡ 让 AI 立即推演盘面」立即触发一次实时推理。
+              </div>
+            ) : (
+              thoughts.map((th) => (
+                <div
+                  key={th.id}
+                  className="rounded-xl bg-[#0a0d12] border border-[#1a2234] p-3 flex flex-col sm:flex-row sm:items-start justify-between gap-3 text-xs"
+                >
+                  <div className="space-y-1.5 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {verdictBadge(th.verdict, th.size_multiplier)}
+                      <span className="font-mono text-indigo-300">{th.symbol}</span>
+                      <span className="text-slate-400">
+                        {th.stage === "PRE_TRADE_VET"
+                          ? "开仓前信号复核"
+                          : th.stage === "STRATEGIST_DISPATCH"
+                            ? `AI 主理人调度 (${th.selected_sub_strategy})`
+                            : "即时盘面推演"}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded font-mono text-[10px] ${
+                          th.provider === "cloud_llm"
+                            ? "bg-cyan-500/15 text-cyan-300 border border-cyan-500/30"
+                            : "bg-slate-800 text-slate-400"
+                        }`}
+                      >
+                        {th.provider === "cloud_llm" ? `CLOUD AI · ${th.model_name}` : "QUANT 多因子兜底"} ·{" "}
+                        {th.latency_ms}ms · 置信度 {(Number(th.confidence) * 100).toFixed(0)}%
+                      </span>
+                    </div>
+                    <p className="text-slate-200 leading-relaxed">{th.thought_zh}</p>
+                  </div>
+                  <div className="text-[11px] text-slate-500 whitespace-nowrap">
+                    {new Date(th.created_at).toLocaleString()}
+                  </div>
+                </div>
+              ))
+            )}
           </div>
         )}
 

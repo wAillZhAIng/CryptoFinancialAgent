@@ -61,6 +61,7 @@ STRATEGY_MIN_TIER: dict[str, str] = {
     "grid_neutral": "free",
     "dca_smart": "free",
     "ping_pong_demo": "free",
+    "ai_strategist": "pro",
     "simple_momentum": "pro",
     "rsi_mean_reversion": "pro",
     "funding_carry": "vip",
@@ -84,8 +85,8 @@ TIER_ENTITLEMENTS: dict[str, dict[str, object]] = {
         "trailing_stop_live": True,
         "win_or_extend": True,
         "perks_zh": [
-            "解锁「多周期趋势突破」&「ADX 波段反转」实盘机器人",
-            "解锁 15m / 30m / 1h 灵敏 K 线周期 + 移动止盈 (Trailing Stop)",
+            "解锁「AI 自主择时主理人」& 开仓前云端 AI 信号复核官",
+            "解锁「多周期趋势突破」&「ADX 波段反转」+ 15m/30m/1h 周期",
             "平台燃料费五折 (5 bps) + 当月回撤次月免费顺延 30 天保障",
         ],
     },

@@ -61,6 +61,15 @@ STRATEGY_DEFAULT_RISK: dict[str, dict[str, Decimal]] = {
         "trailing_stop_pct": Decimal("0"),
         "trailing_arm_pct": Decimal("0"),
     },
+    "ai_strategist": {
+        "take_profit_pct": Decimal("15.0"),
+        "stop_loss_pct": Decimal("3.2"),
+        "trailing_stop_pct": Decimal("2.2"),
+        "trailing_arm_pct": Decimal("3.2"),
+        "atr_sl_mult": Decimal("3.0"),
+        "atr_trail_arm_mult": Decimal("3.0"),
+        "atr_trail_mult": Decimal("2.0"),
+    },
 }
 
 # Strategies that cannot be deployed as live/paper bots yet (research & backtest only).
@@ -585,7 +594,54 @@ class FundingCarryStrategy(BaseStrategy):
         return TradeSignal(None, Decimal("0"), f"carry_hold(ann={annualized_pct:.1f}%)")
 
 
+class AiStrategistStrategy(BaseStrategy):
+    """AI Autonomous Strategist: dynamically switches among Momentum, Grid, Reversion & DCA based on AI brain dispatch."""
+
+    name = "ai_strategist"
+
+    def evaluate(
+        self,
+        *,
+        price_history: list[Decimal],
+        current_position_qty: Decimal,
+        params: dict[str, Any],
+        candles: list[Any] | None = None,
+    ) -> TradeSignal:
+        if len(price_history) < 75:
+            return TradeSignal(None, Decimal("0"), "warming_up_ai_strategist")
+
+        closes = [float(p) for p in price_history[-120:]]
+        sub_name = str(params.get("_ai_active_sub_strategy") or "").strip()
+        if sub_name not in {"simple_momentum", "grid_neutral", "rsi_mean_reversion", "dca_smart"}:
+            # Automatic regime-adaptive weapon selection (also powers historical OOS Backtest!)
+            ctx = _macro_context(closes)
+            _, r_curr = _wilder_rsi(closes[-60:], 14)
+            rsi_val = float(r_curr if r_curr is not None else 50.0)
+            if ctx["bull_trend"] or ctx["bear_trend"]:
+                sub_name = "dca_smart" if (ctx["bull_trend"] and rsi_val <= 46.0) else "simple_momentum"
+            elif rsi_val <= 33.0 or rsi_val >= 67.0:
+                sub_name = "rsi_mean_reversion"
+            else:
+                sub_name = "grid_neutral"
+
+        sub_strat = STRATEGY_REGISTRY.get(sub_name) or GridNeutralStrategy()
+        delegated_params = dict(params)
+        bias = Decimal(str(params.get("_ai_size_bias", "1.0") or "1.0"))
+        if Decimal("0.2") <= bias < Decimal("1.0") and "order_qty" in delegated_params:
+            base_q = Decimal(str(delegated_params["order_qty"]))
+            delegated_params["order_qty"] = str((base_q * bias).quantize(Decimal("0.000001")))
+
+        sig = sub_strat.evaluate(
+            price_history=price_history,
+            current_position_qty=current_position_qty,
+            params=delegated_params,
+            candles=candles,
+        )
+        return TradeSignal(sig.side, sig.qty, f"ai_cmd[{sub_name}]:{sig.reason}")
+
+
 STRATEGY_REGISTRY: dict[str, BaseStrategy] = {
+    AiStrategistStrategy.name: AiStrategistStrategy(),
     FundingCarryStrategy.name: FundingCarryStrategy(),
     SimpleMomentumStrategy.name: SimpleMomentumStrategy(),
     RsiMeanReversionStrategy.name: RsiMeanReversionStrategy(),

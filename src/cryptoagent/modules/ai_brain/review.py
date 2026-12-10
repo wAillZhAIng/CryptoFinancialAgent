@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from cryptoagent.core.config import Settings
 from cryptoagent.models.tables import AiReviewReport, AuditLog, Fill, Order, User
-from cryptoagent.modules.ai_brain.llm_client import OpenAICompatClient
+from cryptoagent.modules.ai_brain.llm_client import resolve_llm_client
 from cryptoagent.modules.billing.service import get_fee_policy
 from cryptoagent.modules.market_data.hub import MarketDataHub
 from cryptoagent.modules.portfolio.service import (
@@ -248,20 +248,20 @@ async def generate_daily_review(
     model_name = "deterministic_review_v2"
     summary_md = _build_quant_review_markdown(metrics, period_days)
 
-    llm = OpenAICompatClient(settings)
+    llm = await resolve_llm_client(session, settings)
     if llm.is_configured:
         text = await llm.chat_text(
             system_prompt=(
                 "You are a quantitative trading coach. Write a concise Markdown post-trade review "
-                "analyzing PnL attribution, expectancy, profit factor, fee drag, and risk "
-                "discipline based strictly on the provided metrics JSON. Do not invent numbers."
+                "in Simplified Chinese analyzing PnL attribution, expectancy, profit factor, fee drag, "
+                "and risk discipline based strictly on the provided metrics JSON. Do not invent numbers."
             ),
             user_prompt=f"Trading metrics ({period_days}d):\n{json.dumps(metrics)}",
         )
         if text:
             summary_md = text
-            provider = "openai_compat"
-            model_name = settings.llm_model
+            provider = "cloud_llm"
+            model_name = llm.model_name
 
     report = AiReviewReport(
         user_id=user.id,

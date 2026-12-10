@@ -18,6 +18,7 @@ from cryptoagent.core.crypto_vault import EnvelopeVault
 from cryptoagent.core.rate_limit import RateLimiter
 from cryptoagent.models.tables import (
     AiRegimeSnapshot,
+    AiThoughtLog,
     BotInstance,
     ExchangeAccount,
     Fill,
@@ -25,6 +26,10 @@ from cryptoagent.models.tables import (
     User,
 )
 from cryptoagent.modules.ai_brain.regime import refresh_global_regime
+from cryptoagent.modules.ai_brain.thought_engine import (
+    dispatch_ai_strategist_plan,
+    evaluate_pre_trade_vet,
+)
 from cryptoagent.modules.billing.service import (
     InsufficientCreditsError,
     calculate_platform_fee,
@@ -641,6 +646,24 @@ class ExecutionEngine:
                         alloc_usd * (order_pct / Decimal("100")) * Decimal(lev) / mark_price
                     ).quantize(Decimal("0.000001"))
                     eval_params["order_qty"] = str(max(dyn_qty, Decimal("0.000001")))
+                if bot.strategy_name == "ai_strategist":
+                    pre_regime = await session.scalar(
+                        select(AiRegimeSnapshot).order_by(AiRegimeSnapshot.id.desc()).limit(1)
+                    )
+                    dispatched = await dispatch_ai_strategist_plan(
+                        session,
+                        settings=self._settings,
+                        vault=self._vault,
+                        market_hub=self._market_hub,
+                        user=user,
+                        bot=bot,
+                        mark_price=mark_price,
+                        position_qty=position_qty,
+                        macro_regime=pre_regime,
+                    )
+                    for k_ai in ("_ai_active_sub_strategy", "_ai_size_bias", "step_pct"):
+                        if k_ai in dispatched:
+                            eval_params[k_ai] = dispatched[k_ai]
                 strategy = get_strategy(bot.strategy_name)
                 signal = strategy.evaluate(
                     price_history=history,
@@ -725,6 +748,58 @@ class ExecutionEngine:
             else risk_decision.adjusted_qty
         )
 
+        # Pre-Trade AI Signal Vet Officer: wakes up ONLY on real strategy entry/add signals (never blocks exits!)
+        vet_thought_log_id: int | None = None
+        vet_eligible = (
+            not is_closing_trade
+            and force_side is None
+            and bot.strategy_name != "ping_pong_demo"
+            and bool((bot.risk_config_json or {}).get("ai_signal_vet", True))
+            and (
+                bot.strategy_name == "ai_strategist"
+                or bot.mode == "paper"
+                or user.role == "admin"
+                or user.plan_tier in ("pro", "vip")
+            )
+        )
+        if vet_eligible:
+            vet = await evaluate_pre_trade_vet(
+                session,
+                settings=self._settings,
+                vault=self._vault,
+                market_hub=self._market_hub,
+                user=user,
+                bot=bot,
+                side=signal.side,
+                proposed_qty=exec_qty,
+                mark_price=mark_price,
+                position_qty=position_qty,
+                signal_reason=signal.reason,
+                macro_regime=latest_regime,
+            )
+            vet_thought_log_id = vet.thought_log_id
+            if not vet.allowed:
+                await record_audit_log(
+                    session,
+                    user_id=user.id,
+                    action="ai_signal_vet_veto",
+                    resource=f"bot:{bot.id}",
+                    metadata={
+                        "symbol": bot.symbol,
+                        "side": signal.side,
+                        "signal_reason": signal.reason,
+                        "provider": vet.provider,
+                        "model": vet.model_name,
+                    },
+                )
+                await session.commit()
+                return TickResult(bot.id, False, bot.state, f"ai_signal_veto:{vet.verdict}")
+            if vet.size_multiplier < Decimal("1.00"):
+                exec_qty = max(
+                    Decimal("0.000001"),
+                    (exec_qty * vet.size_multiplier).quantize(Decimal("0.000001")),
+                )
+
         # Quant Safeguard: before executing a live/testnet Perp closing order, verify actual exchange position
         # when the CEX client exposes `fetch_positions` so manual user closes on Binance/OKX App NEVER flip into a naked reverse position!
         if is_closing_trade and bot.mode in ("testnet", "live") and bot.market_type == "perp":
@@ -804,6 +879,12 @@ class ExecutionEngine:
         )
         session.add(order)
         await session.flush()
+        if vet_thought_log_id is not None:
+            t_row = await session.scalar(
+                select(AiThoughtLog).where(AiThoughtLog.id == vet_thought_log_id)
+            )
+            if t_row is not None:
+                t_row.order_id = order.id
 
         # 1. Pre-authorize (Hold) platform fee from user's credit ledger
         try:

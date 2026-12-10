@@ -424,6 +424,71 @@ class AiReviewReport(Base):
     )
 
 
+class AiEngineConfig(Base):
+    """Singleton encrypted Cloud AI API configuration managed by the stationmaster."""
+
+    __tablename__ = "ai_engine_configs"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default="primary")
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    base_url: Mapped[str] = mapped_column(
+        String(255), nullable=False, default="https://nblol.cc/v1"
+    )
+    api_key_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    api_key_masked: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    model_name: Mapped[str] = mapped_column(String(128), nullable=False, default="gpt-4o-mini")
+    vet_timeout_seconds: Mapped[Decimal] = mapped_column(
+        Numeric(5, 2), nullable=False, default=Decimal("4.50")
+    )
+    pre_trade_vet_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    last_test_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_test_latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_test_message: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    last_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
+    )
+
+
+class AiThoughtLog(Base):
+    """Per-bot visible AI reasoning, pre-trade signal vet, and autonomous strategy dispatch log."""
+
+    __tablename__ = "ai_thought_logs"
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    bot_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("bot_instances.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    order_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("orders.id", ondelete="SET NULL"), nullable=True
+    )
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False)
+    strategy_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    # PRE_TRADE_VET | STRATEGIST_DISPATCH | ON_DEMAND_ANALYSIS
+    stage: Mapped[str] = mapped_column(String(32), nullable=False)
+    signal_side: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # APPROVE | SCALE_DOWN | VETO | SWITCH_STRATEGY | HOLD_WAIT
+    verdict: Mapped[str] = mapped_column(String(24), nullable=False)
+    size_multiplier: Mapped[Decimal] = mapped_column(
+        Numeric(5, 2), nullable=False, default=Decimal("1.00")
+    )
+    selected_sub_strategy: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    confidence: Mapped[Decimal] = mapped_column(
+        Numeric(5, 4), nullable=False, default=Decimal("0.8000")
+    )
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    model_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    latency_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    thought_zh: Mapped[str] = mapped_column(Text, nullable=False)
+    context_json: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+
+
 # ==================== 7. P0/P1 Commercial Deposits, Recovery & Subscriptions ====================
 
 

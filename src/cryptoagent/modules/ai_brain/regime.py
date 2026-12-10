@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from cryptoagent.core.config import Settings
 from cryptoagent.models.tables import AiRegimeSnapshot
-from cryptoagent.modules.ai_brain.llm_client import OpenAICompatClient
+from cryptoagent.modules.ai_brain.llm_client import resolve_llm_client
 from cryptoagent.modules.market_data.hub import MarketDataHub
 
 ALLOWED_REGIMES = {"BULLISH", "NEUTRAL", "BEARISH", "HIGH_RISK"}
@@ -168,7 +168,7 @@ async def refresh_global_regime(
     settings: Settings,
 ) -> AiRegimeSnapshot:
     features = extract_market_features(market_hub)
-    llm = OpenAICompatClient(settings)
+    llm = await resolve_llm_client(session, settings)
 
     provider = "quant_fallback"
     model_name = "deterministic_regime_v1"
@@ -181,7 +181,7 @@ async def refresh_global_regime(
                 "regime from numeric market features. Reply ONLY with strict JSON containing keys: "
                 "regime (BULLISH|NEUTRAL|BEARISH|HIGH_RISK), "
                 "risk_mode (NORMAL|DEFENSIVE|HALT_LONG|HALT_ALL), "
-                "confidence (0.0 to 1.0), summary (max 2 sentences)."
+                "confidence (0.0 to 1.0), summary (max 2 sentences, in Simplified Chinese)."
             ),
             user_prompt=f"Market features JSON:\n{json.dumps(features)}",
         )
@@ -196,8 +196,8 @@ async def refresh_global_regime(
                     "confidence": conf,
                     "summary": str(parsed.get("summary") or decision["summary"])[:500],
                 }
-                provider = "openai_compat"
-                model_name = settings.llm_model
+                provider = "cloud_llm"
+                model_name = llm.model_name
 
     enriched_features = enrich_regime_actionable_plan(
         decision["regime"], decision["risk_mode"], features

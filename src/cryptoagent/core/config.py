@@ -253,11 +253,20 @@ def assert_safe_outbound_url(raw_url: str, *, is_production: bool = False) -> st
     ):
         raise ValueError(f"Blocked local hostname in production: {hostname}")
 
+    fake_ip_net = ipaddress.ip_network("198.18.0.0/15")
     try:
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         infos = socket.getaddrinfo(hostname, port)
         for info in infos:
             resolved_ip = str(info[4][0])
+            if not is_production:
+                try:
+                    ip_obj = ipaddress.ip_address(resolved_ip)
+                    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in fake_ip_net:
+                        # Local workstation TUN Fake-IP DNS (Clash / sing-box) for public domains in dev/sandbox
+                        continue
+                except ValueError:
+                    pass
             if _is_blocked_ip(resolved_ip, allow_loopback=allow_loopback):
                 raise ValueError(f"SSRF blocked: {hostname} resolves to protected IP {resolved_ip}")
     except socket.gaierror:

@@ -21,6 +21,8 @@ import {
 import { StatusBadge } from "../components/StatusBadge";
 import {
   api,
+  type AdminAiConfig,
+  type AdminAiConfigTestResult,
   type AdminAuditLogItem,
   type AdminBotItem,
   type AdminExchangeItem,
@@ -35,7 +37,7 @@ import {
   type User,
 } from "../lib/api";
 
-export type AdminTabKey = "finance" | "bots" | "users" | "ops" | "audit";
+export type AdminTabKey = "finance" | "ai_engine" | "bots" | "users" | "ops" | "audit";
 
 const PRESET_BAN_REASONS = [
   "高频异常脚本刷接口 / 恶意占用撮合队列",
@@ -73,6 +75,16 @@ export function AdminConsolePage({
   const [unmatched, setUnmatched] = useState<UnmatchedChainTx[]>([]);
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
   const [auditLogs, setAuditLogs] = useState<AdminAuditLogItem[]>([]);
+  const [aiConfig, setAiConfig] = useState<AdminAiConfig | null>(null);
+  const [aiBaseUrl, setAiBaseUrl] = useState("https://nblol.cc/v1");
+  const [aiApiKey, setAiApiKey] = useState("");
+  const [aiModelName, setAiModelName] = useState("gpt-4o-mini");
+  const [aiEnabled, setAiEnabled] = useState(true);
+  const [aiPreVetEnabled, setAiPreVetEnabled] = useState(true);
+  const [aiTimeoutSec, setAiTimeoutSec] = useState("4.50");
+  const [aiSaving, setAiSaving] = useState(false);
+  const [aiTesting, setAiTesting] = useState(false);
+  const [aiTestResult, setAiTestResult] = useState<AdminAiConfigTestResult | null>(null);
 
   // Filters & Form States
   const [botModeFilter, setBotModeFilter] = useState<"" | "live" | "testnet" | "paper">("");
@@ -134,7 +146,7 @@ export function AdminConsolePage({
     if (user.role !== "admin") return;
     setLoading(true);
     try {
-      const [ov, tb, rec, us, bs, exs, unm, tks, logs] = await Promise.all([
+      const [ov, tb, rec, us, bs, exs, unm, tks, logs, aiCfg] = await Promise.all([
         api.adminOverview(),
         api.adminTrialBalance(),
         api.adminUsdtReconcile(),
@@ -144,6 +156,7 @@ export function AdminConsolePage({
         api.adminUnmatchedTxs(),
         api.adminListSupportTickets(),
         api.adminListAuditLogs(auditFilter || undefined, 100),
+        api.adminGetAiConfig(),
       ]);
       setOverview(ov);
       setTrial(tb);
@@ -154,6 +167,12 @@ export function AdminConsolePage({
       setUnmatched(unm);
       setTickets(tks);
       setAuditLogs(logs);
+      setAiConfig(aiCfg);
+      setAiBaseUrl(aiCfg.base_url || "https://nblol.cc/v1");
+      setAiModelName(aiCfg.model_name || "gpt-4o-mini");
+      setAiEnabled(aiCfg.enabled);
+      setAiPreVetEnabled(aiCfg.pre_trade_vet_enabled);
+      setAiTimeoutSec(aiCfg.vet_timeout_seconds || "4.50");
     } catch (err) {
       onToast(err instanceof Error ? err.message : "加载站长后台数据失败", "err");
     } finally {
@@ -368,8 +387,66 @@ export function AdminConsolePage({
     }
   }
 
+  async function handleSaveAiConfig(e: React.FormEvent, clearKey = false) {
+    e.preventDefault();
+    setAiSaving(true);
+    try {
+      const updated = await api.adminUpdateAiConfig({
+        enabled: aiEnabled,
+        base_url: aiBaseUrl.trim() || "https://nblol.cc/v1",
+        api_key: clearKey ? null : aiApiKey.trim() || null,
+        clear_api_key: clearKey,
+        model_name: aiModelName.trim() || "gpt-4o-mini",
+        vet_timeout_seconds: aiTimeoutSec,
+        pre_trade_vet_enabled: aiPreVetEnabled,
+      });
+      setAiConfig(updated);
+      setAiApiKey("");
+      onToast(
+        clearKey
+          ? "已清除云端 API Key，自动切回本地量化规则引擎"
+          : `云端 AI 大脑配置已 AES-256-GCM 加密保存并实时生效（模型：${updated.model_name}）`,
+        "ok"
+      );
+      await Promise.all([onRefresh(), loadAll()]);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "保存云端 AI 配置失败", "err");
+    } finally {
+      setAiSaving(false);
+    }
+  }
+
+  async function handleTestAiConfig() {
+    setAiTesting(true);
+    setAiTestResult(null);
+    try {
+      const res = await api.adminTestAiConfig({
+        base_url: aiBaseUrl.trim() || undefined,
+        api_key: aiApiKey.trim() || undefined,
+        model_name: aiModelName.trim() || undefined,
+      });
+      setAiTestResult(res);
+      if (res.ok) {
+        onToast(`云端 AI 握手成功！延迟 ${res.latency_ms}ms · 回复：${res.message}`, "ok");
+      } else {
+        onToast(`云端 AI 连通性异常：${res.message}`, "err");
+      }
+      await loadAll();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "测试云端 AI 失败", "err");
+    } finally {
+      setAiTesting(false);
+    }
+  }
+
   const tabs: { id: AdminTabKey; label: string; icon: React.ReactNode; badge?: number }[] = [
     { id: "finance", label: "经营与财务对账", icon: <Scale className="w-4 h-4" /> },
+    {
+      id: "ai_engine",
+      label: "云端 AI 大脑接口",
+      icon: <Brain className="w-4 h-4 text-cyan-400" />,
+      badge: aiConfig?.stats_24h?.cloud_llm_thoughts || undefined,
+    },
     {
       id: "bots",
       label: "全站机器人与急停",
@@ -437,6 +514,19 @@ export function AdminConsolePage({
             className="px-3 py-2 rounded-xl bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-400/30 text-indigo-200 text-xs font-semibold cursor-pointer"
           >
             立即扫块 TRC-20
+          </button>
+          <button
+            onClick={() => switchTab("ai_engine")}
+            className={`px-3 py-2 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer ${
+              aiConfig?.has_api_key && aiConfig?.enabled
+                ? "bg-cyan-500/15 hover:bg-cyan-500/25 border-cyan-400/40 text-cyan-200"
+                : "bg-amber-500/15 hover:bg-amber-500/25 border-amber-400/40 text-amber-200"
+            }`}
+          >
+            <Brain className="w-3.5 h-3.5" />
+            {aiConfig?.has_api_key && aiConfig?.enabled
+              ? `云端 AI 已就绪 (${aiConfig.model_name})`
+              : "配置云端 AI API"}
           </button>
           <button
             onClick={handleRefreshRegime}
@@ -1357,6 +1447,265 @@ export function AdminConsolePage({
               </div>
             )}
           </div>
+        </div>
+      )}
+
+      {/* TAB 6: Cloud AI Brain API Gateway & Encrypted Key Config */}
+      {tab === "ai_engine" && (
+        <div className="space-y-5">
+          {/* 4 KPI Cards */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+            <div className="rounded-2xl bg-[#111725] border border-[#1E273B] p-4">
+              <div className="text-xs text-slate-400">当前 AI 思考驱动源</div>
+              <div
+                className={`text-base font-extrabold mt-1 ${
+                  aiConfig?.has_api_key && aiConfig?.enabled ? "text-cyan-300" : "text-amber-300"
+                }`}
+              >
+                {aiConfig?.has_api_key && aiConfig?.enabled
+                  ? `☁️ CLOUD AI (${aiConfig.model_name})`
+                  : "⚙️ 本地多因子量化兜底"}
+              </div>
+              <div className="text-[11px] text-slate-400 mt-1 font-mono truncate">
+                {aiConfig?.base_url || "https://nblol.cc/v1"}
+              </div>
+            </div>
+
+            <div className="rounded-2xl bg-[#111725] border border-[#1E273B] p-4">
+              <div className="text-xs text-slate-400">云端 API Key 加密状态</div>
+              <div className="text-base font-extrabold text-emerald-400 mt-1 font-mono">
+                {aiConfig?.has_api_key ? aiConfig.api_key_masked : "未录入（0 成本兜底中）"}
+              </div>
+              <div className="text-[11px] text-slate-400 mt-1">
+                AES-256-GCM 信封加密 · 前端永不明文回显
+              </div>
+            </div>
+
+            <div className="rounded-2xl bg-[#111725] border border-[#1E273B] p-4">
+              <div className="text-xs text-slate-400">近 24h AI 盘面思考与调度</div>
+              <div className="text-base font-extrabold text-white mt-1 tabular-nums">
+                {aiConfig?.stats_24h?.total_thoughts || 0} 次总推演
+              </div>
+              <div className="text-[11px] text-cyan-300 mt-1 tabular-nums">
+                其中云端大模型真推理：{aiConfig?.stats_24h?.cloud_llm_thoughts || 0} 次
+              </div>
+            </div>
+
+            <div className="rounded-2xl bg-[#111725] border border-[#1E273B] p-4">
+              <div className="text-xs text-slate-400">近 24h 开仓复核避险战果</div>
+              <div className="text-base font-extrabold text-amber-300 mt-1 tabular-nums">
+                否决 {aiConfig?.stats_24h?.veto_count || 0} 笔 · 降仓{" "}
+                {aiConfig?.stats_24h?.scale_down_count || 0} 笔
+              </div>
+              <div className="text-[11px] text-slate-400 mt-1">
+                超时 {aiConfig?.vet_timeout_seconds || "4.50"}s 自动无感降级不卡单
+              </div>
+            </div>
+          </div>
+
+          {/* Main Encrypted Cloud AI API Config Form */}
+          <form
+            onSubmit={(e) => handleSaveAiConfig(e, false)}
+            className="rounded-2xl bg-[#111725] border border-cyan-500/35 p-5 space-y-5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E273B] pb-3.5">
+              <div>
+                <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                  <KeyRound className="w-4 h-4 text-cyan-400" />
+                  全站云端 AI 大脑 API 接入配置（站长唯一私有托管 · 零重启热生效）
+                </h3>
+                <p className="text-xs text-slate-400 mt-1">
+                  统一驱动全站四大真思考引擎：① 开仓前 AI 信号复核官 · ② AI 自主择时组合主理人 · ③ 宏观风险周期防火墙 · ④ 每日交易复盘教练。普通客户永远无法读取您的上游接口地址与密钥。
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setAiBaseUrl("https://nblol.cc/v1");
+                  onToast("已填入您自营的 NBlol 官方网关 https://nblol.cc/v1", "ok");
+                }}
+                className="px-3 py-1.5 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/35 text-cyan-200 text-xs font-bold cursor-pointer"
+              >
+                ⚡ 一键填入自营 NBlol (https://nblol.cc/v1)
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+              <div className="space-y-1.5">
+                <label className="font-semibold text-slate-200 block">
+                  1. 云端 OpenAI 兼容接口地址 (Base URL)
+                </label>
+                <input
+                  type="url"
+                  required
+                  value={aiBaseUrl}
+                  onChange={(e) => setAiBaseUrl(e.target.value)}
+                  placeholder="https://nblol.cc/v1"
+                  className="w-full rounded-xl bg-[#0C101B] border border-[#27334E] px-3 py-2.5 text-white font-mono focus:border-cyan-400 focus:outline-none"
+                />
+                <div className="flex flex-wrap gap-1.5 pt-0.5 text-[11px]">
+                  {[
+                    { label: "自营 NBlol", url: "https://nblol.cc/v1" },
+                    { label: "OpenAI 官方", url: "https://api.openai.com/v1" },
+                    { label: "DeepSeek 官方", url: "https://api.deepseek.com/v1" },
+                  ].map((p) => (
+                    <button
+                      type="button"
+                      key={p.url}
+                      onClick={() => setAiBaseUrl(p.url)}
+                      className="px-2 py-0.5 rounded bg-[#161F33] hover:bg-[#202D4A] text-slate-300 cursor-pointer"
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="font-semibold text-slate-200 block">
+                  2. 云端 API 密钥 (API Key · AES-256-GCM 加密存储)
+                </label>
+                <input
+                  type="password"
+                  value={aiApiKey}
+                  onChange={(e) => setAiApiKey(e.target.value)}
+                  placeholder={
+                    aiConfig?.has_api_key
+                      ? `已加密保存 (${aiConfig.api_key_masked}) · 留空则保持原密钥不变`
+                      : "粘贴您在 https://nblol.cc 创建的 sk-... 密钥"
+                  }
+                  className="w-full rounded-xl bg-[#0C101B] border border-[#27334E] px-3 py-2.5 text-white font-mono focus:border-cyan-400 focus:outline-none"
+                />
+                <div className="text-[11px] text-slate-400">
+                  密钥提交后立即使用信封加密落库，仅在服务端执行推理瞬间内存解密。
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="font-semibold text-slate-200 block">
+                  3. 思考推理模型名称 (Model Name)
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={aiModelName}
+                  onChange={(e) => setAiModelName(e.target.value)}
+                  placeholder="gpt-4o-mini"
+                  className="w-full rounded-xl bg-[#0C101B] border border-[#27334E] px-3 py-2.5 text-white font-mono focus:border-cyan-400 focus:outline-none"
+                />
+                <div className="flex flex-wrap gap-1.5 pt-0.5 text-[11px]">
+                  {[
+                    "gpt-4o-mini",
+                    "claude-haiku-4-5-20251001",
+                    "deepseek-chat",
+                    "gemini-2.5-flash",
+                    "gpt-4o",
+                  ].map((m) => (
+                    <button
+                      type="button"
+                      key={m}
+                      onClick={() => setAiModelName(m)}
+                      className={`px-2 py-0.5 rounded font-mono cursor-pointer ${
+                        aiModelName === m
+                          ? "bg-cyan-600 text-white"
+                          : "bg-[#161F33] hover:bg-[#202D4A] text-slate-300"
+                      }`}
+                    >
+                      {m}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="font-semibold text-slate-200 block">
+                  4. 开仓前复核硬超时阈值（秒 · 超时自动降级不卡单）
+                </label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min="1.5"
+                  max="20"
+                  required
+                  value={aiTimeoutSec}
+                  onChange={(e) => setAiTimeoutSec(e.target.value)}
+                  className="w-full rounded-xl bg-[#0C101B] border border-[#27334E] px-3 py-2.5 text-white font-mono focus:border-cyan-400 focus:outline-none"
+                />
+                <div className="flex flex-wrap items-center gap-4 pt-1">
+                  <label className="inline-flex items-center gap-2 cursor-pointer text-slate-200">
+                    <input
+                      type="checkbox"
+                      checked={aiEnabled}
+                      onChange={(e) => setAiEnabled(e.target.checked)}
+                      className="accent-cyan-500"
+                    />
+                    启用云端 AI 推理总开关
+                  </label>
+                  <label className="inline-flex items-center gap-2 cursor-pointer text-slate-200">
+                    <input
+                      type="checkbox"
+                      checked={aiPreVetEnabled}
+                      onChange={(e) => setAiPreVetEnabled(e.target.checked)}
+                      className="accent-cyan-500"
+                    />
+                    启用开仓前 AI 信号复核官
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            {/* Live Connectivity Result Banner */}
+            {(aiTestResult || aiConfig?.last_test_status) && (
+              <div
+                className={`rounded-xl p-3.5 text-xs border flex flex-wrap items-center justify-between gap-2 ${
+                  (aiTestResult ? aiTestResult.ok : aiConfig?.last_test_status === "ok")
+                    ? "bg-emerald-950/35 border-emerald-500/40 text-emerald-200"
+                    : "bg-rose-950/35 border-rose-500/40 text-rose-200"
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>
+                    <b>最近云端握手结果：</b>
+                    {aiTestResult ? aiTestResult.message : aiConfig?.last_test_message}
+                  </span>
+                </div>
+                <span className="font-mono text-[11px]">
+                  延迟 {aiTestResult ? aiTestResult.latency_ms : aiConfig?.last_test_latency_ms}ms
+                </span>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#1E273B]">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={aiTesting}
+                  onClick={handleTestAiConfig}
+                  className="px-4 py-2 rounded-xl bg-cyan-600/25 hover:bg-cyan-600/40 border border-cyan-400/40 text-cyan-200 text-xs font-bold cursor-pointer disabled:opacity-50"
+                >
+                  {aiTesting ? "正在握手测试..." : "⚡ 一键测试云端连通性"}
+                </button>
+                <button
+                  type="submit"
+                  disabled={aiSaving}
+                  className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold shadow shadow-indigo-600/25 cursor-pointer disabled:opacity-50"
+                >
+                  {aiSaving ? "加密保存中..." : "💾 加密保存并全站立即热生效"}
+                </button>
+              </div>
+              {aiConfig?.has_api_key && (
+                <button
+                  type="button"
+                  disabled={aiSaving}
+                  onClick={(e) => handleSaveAiConfig(e, true)}
+                  className="px-3 py-1.5 rounded-xl bg-rose-600/15 hover:bg-rose-600/30 border border-rose-500/30 text-rose-300 text-xs font-semibold cursor-pointer"
+                >
+                  清除已存云端密钥
+                </button>
+              )}
+            </div>
+          </form>
         </div>
       )}
 

@@ -69,7 +69,7 @@ function resolveInitialRoute(): { page: PageKey; adminTab: AdminTabKey } {
   const path = window.location.pathname.toLowerCase();
   const params = new URLSearchParams(window.location.search);
   const rawTab = (params.get("tab") || "").toLowerCase();
-  const validTabs: AdminTabKey[] = ["finance", "bots", "users", "ops", "audit"];
+  const validTabs: AdminTabKey[] = ["finance", "ai_engine", "bots", "users", "ops", "audit"];
   const adminTab: AdminTabKey = validTabs.includes(rawTab as AdminTabKey)
     ? (rawTab as AdminTabKey)
     : "finance";

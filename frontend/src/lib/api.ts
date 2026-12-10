@@ -251,6 +251,56 @@ export interface AiReviewReport {
   created_at: string;
 }
 
+export interface AiThoughtLogItem {
+  id: number;
+  bot_id: string | null;
+  order_id: string | null;
+  symbol: string;
+  strategy_name: string;
+  stage: "PRE_TRADE_VET" | "STRATEGIST_DISPATCH" | "ON_DEMAND_ANALYSIS" | string;
+  signal_side: string | null;
+  verdict: "APPROVE" | "SCALE_DOWN" | "VETO" | "SWITCH_STRATEGY" | "HOLD_WAIT" | string;
+  size_multiplier: string;
+  selected_sub_strategy: string | null;
+  confidence: string;
+  provider: "cloud_llm" | "quant_cot_fallback" | string;
+  model_name: string;
+  latency_ms: number;
+  thought_zh: string;
+  context_json: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface AdminAiConfig {
+  enabled: boolean;
+  base_url: string;
+  has_api_key: boolean;
+  api_key_masked: string;
+  source: "db_encrypted" | "env_fallback" | "unconfigured" | "disabled" | string;
+  model_name: string;
+  vet_timeout_seconds: string;
+  pre_trade_vet_enabled: boolean;
+  last_test_status: string | null;
+  last_test_latency_ms: number | null;
+  last_test_message: string | null;
+  last_tested_at: string | null;
+  stats_24h: {
+    total_thoughts: number;
+    cloud_llm_thoughts: number;
+    veto_count: number;
+    scale_down_count: number;
+  };
+}
+
+export interface AdminAiConfigTestResult {
+  ok: boolean;
+  latency_ms: number;
+  base_url: string;
+  model_name: string;
+  message: string;
+  tested_at: string;
+}
+
 export interface DepositConfig {
   tron_network: "nile_testnet" | "mainnet" | string;
   sandbox_mode?: boolean;
@@ -800,6 +850,12 @@ export const api = {
       body: body ? JSON.stringify(body) : undefined,
     }),
   botPosition: (id: string) => apiRequest<BotPosition>(`/bots/${id}/position`),
+  listAiThoughts: (botId?: string, limit = 30) =>
+    apiRequest<AiThoughtLogItem[]>(
+      `/ai/thoughts?limit=${limit}${botId ? `&bot_id=${encodeURIComponent(botId)}` : ""}`
+    ),
+  triggerBotAiThink: (botId: string) =>
+    apiRequest<AiThoughtLogItem>(`/bots/${botId}/ai-think`, { method: "POST" }),
   listOrders: (limit = 60, mode?: string) =>
     apiRequest<Order[]>(
       `/orders?limit=${limit}${mode ? `&mode=${encodeURIComponent(mode)}` : ""}`
@@ -990,6 +1046,29 @@ export const api = {
     return apiRequest<AdminAuditLogItem[]>(`/admin/audit-logs?${qs.toString()}`);
   },
   adminRefreshAiRegime: () => apiRequest<AiRegimeSnapshot>("/admin/ai/refresh-regime", { method: "POST" }),
+  adminGetAiConfig: () => apiRequest<AdminAiConfig>("/admin/ai-config"),
+  adminUpdateAiConfig: (payload: {
+    enabled: boolean;
+    base_url: string;
+    api_key?: string | null;
+    clear_api_key?: boolean;
+    model_name: string;
+    vet_timeout_seconds: string;
+    pre_trade_vet_enabled: boolean;
+  }) =>
+    apiRequest<AdminAiConfig>("/admin/ai-config", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  adminTestAiConfig: (payload?: {
+    base_url?: string;
+    api_key?: string;
+    model_name?: string;
+  }) =>
+    apiRequest<AdminAiConfigTestResult>("/admin/ai-config/test", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
   adminSimulateChainTx: (amount: string) =>
     apiRequest<{
       tx_hash: string;
