@@ -104,6 +104,7 @@ function AppShell() {
   }, []);
   const [envMode, setEnvMode] = useState<"ALL" | "PAPER" | "TESTNET" | "LIVE">("ALL");
   const [selectedBotId, setSelectedBotId] = useState<string>("");
+  const [preselectedStrategy, setPreselectedStrategy] = useState<string>("");
 
   const [tickers, setTickers] = useState<Ticker[]>([]);
   const [strategies, setStrategies] = useState<StrategyCatalogItem[]>([]);
@@ -573,6 +574,12 @@ function AppShell() {
                 setSelectedBotId(botId);
                 setPage("monitor");
               }}
+              onRecommendStrategy={(stratName) => {
+                setPreselectedStrategy(stratName);
+                setPage("strategy");
+              }}
+              onRefresh={refreshData}
+              onToast={showToast}
               onNavigate={(p) => setPage(p)}
             />
           )}
@@ -593,6 +600,7 @@ function AppShell() {
               strategies={strategies}
               keys={keys}
               creditAccount={creditAccount}
+              initialStrategy={preselectedStrategy}
               onBotCreated={async (botId) => {
                 setSelectedBotId(botId);
                 await refreshData();
@@ -619,6 +627,7 @@ function AppShell() {
 
           {page === "billing" && (
             <BillingVaultPage
+              user={user}
               creditAccount={creditAccount}
               ledger={ledger}
               keys={keys}

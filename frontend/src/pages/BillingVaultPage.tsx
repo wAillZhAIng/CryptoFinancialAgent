@@ -25,6 +25,7 @@ import {
   type ExchangeAccount,
   type LedgerEntry,
   type SubscriptionPlanOption,
+  type User,
 } from "../lib/api";
 
 function formatExactUsdt(raw: string | number): string {
@@ -42,6 +43,7 @@ function parseUtcMs(iso: string): number {
 }
 
 export function BillingVaultPage({
+  user,
   creditAccount,
   ledger,
   keys,
@@ -51,6 +53,7 @@ export function BillingVaultPage({
   onRefresh,
   onToast,
 }: {
+  user?: User | null;
   creditAccount: CreditAccount | null;
   ledger: LedgerEntry[];
   keys: ExchangeAccount[];
@@ -84,6 +87,25 @@ export function BillingVaultPage({
   // Subscription state
   const [subCycle, setSubCycle] = useState<"monthly" | "yearly">("monthly");
   const [subBusy, setSubBusy] = useState(false);
+  const [extendBusy, setExtendBusy] = useState(false);
+
+  async function handleClaimWinOrExtend() {
+    setExtendBusy(true);
+    try {
+      const res = await api.claimWinOrExtend();
+      onToast(
+        `回撤免月费顺延已生效！已免费为您顺延 +${res.extended_days} 天（至 ${new Date(
+          res.new_expires_at
+        ).toLocaleDateString()}）`,
+        "ok"
+      );
+      await onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "暂不符合顺延条件", "err");
+    } finally {
+      setExtendBusy(false);
+    }
+  }
 
   useEffect(() => {
     const id = setInterval(() => setNowMs(Date.now()), 1000);
@@ -533,34 +555,74 @@ export function BillingVaultPage({
                 ))}
               </div>
             </div>
-            <div className="grid grid-cols-2 gap-2.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               {plans.map((p) => {
                 const price = subCycle === "monthly" ? p.monthly_credits : p.yearly_credits;
+                const isCurrent = (creditAccount?.plan_tier || user?.plan_tier) === p.plan_tier;
                 return (
                   <div
                     key={p.plan_tier}
-                    className="rounded-xl bg-[#0b0e14] border border-[#24304a] p-3 flex flex-col justify-between gap-2 text-xs"
+                    className={`rounded-xl bg-[#0b0e14] border p-3.5 flex flex-col justify-between gap-2.5 text-xs ${
+                      p.plan_tier === "vip" ? "border-amber-500/40" : "border-[#24304a]"
+                    }`}
                   >
-                    <div>
-                      <div className="flex justify-between font-bold">
-                        <span className="uppercase text-indigo-300">{p.plan_tier}</span>
-                        <span className="text-emerald-400">{Number(p.commission_bps)} bps</span>
+                    <div className="space-y-1.5">
+                      <div className="flex justify-between items-center font-bold">
+                        <span
+                          className={`uppercase ${
+                            p.plan_tier === "vip" ? "text-amber-300" : "text-indigo-300"
+                          }`}
+                        >
+                          {p.plan_tier} 专业版
+                        </span>
+                        <span className="text-emerald-400">
+                          {Number(p.commission_bps)} bps 燃料费
+                        </span>
                       </div>
-                      <div className="text-[11px] text-slate-400 mt-0.5">
-                        最多 {p.max_active_bots} 机器人 · {p.max_llm_calls_day} 次 AI/日
+                      <div className="text-[11px] text-slate-300 font-medium">
+                        最多 {p.max_active_bots} 台并发机器人 · {p.max_live_exchanges || 2} 家实盘交易所
                       </div>
+                      {p.perks_zh && p.perks_zh.length > 0 && (
+                        <ul className="space-y-1 pt-1 border-t border-[#1a2236] text-[11px] text-slate-400">
+                          {p.perks_zh.slice(0, 4).map((perk, idx) => (
+                            <li key={idx} className="flex items-start gap-1.5">
+                              <Check className="w-3 h-3 text-emerald-400 shrink-0 mt-0.5" />
+                              <span>{perk}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
                     </div>
                     <button
                       disabled={subBusy}
                       onClick={() => handleSubscribe(p.plan_tier as "pro" | "vip")}
-                      className="w-full py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold cursor-pointer disabled:opacity-50"
+                      className={`w-full py-1.5 rounded-lg font-semibold cursor-pointer disabled:opacity-50 ${
+                        p.plan_tier === "vip"
+                          ? "bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold"
+                          : "bg-indigo-600 hover:bg-indigo-500 text-white"
+                      }`}
                     >
-                      {Number(price)} Credits 立即升级
+                      {Number(price)} Credits {isCurrent ? "续费顺延" : "立即升级"}
                     </button>
                   </div>
                 );
               })}
             </div>
+            {(creditAccount?.plan_tier === "pro" || creditAccount?.plan_tier === "vip") && (
+              <div className="rounded-xl bg-emerald-950/25 border border-emerald-500/30 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="text-emerald-200">
+                  🛡️ <b>回撤免月费顺延保障 (Win-or-Extend)</b>：订阅期内若有实盘/模拟交易且周期净盈亏为负，可免费顺延 +30 天（到期亦自动触发）。
+                </span>
+                <button
+                  type="button"
+                  disabled={extendBusy}
+                  onClick={handleClaimWinOrExtend}
+                  className="px-2.5 py-1 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/40 text-emerald-300 font-bold cursor-pointer disabled:opacity-50"
+                >
+                  {extendBusy ? "核验中..." : "一键核验顺延"}
+                </button>
+              </div>
+            )}
           </div>
         </div>
 

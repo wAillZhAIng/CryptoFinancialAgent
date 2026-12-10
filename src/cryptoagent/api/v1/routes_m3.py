@@ -14,6 +14,7 @@ from cryptoagent.api.v1.schemas import (
     BacktestRunRequest,
     BacktestRunResponse,
 )
+from cryptoagent.core.config import GLOBAL_LIQUID_SYMBOLS
 from cryptoagent.models.tables import AiReviewReport, BacktestRun, User
 from cryptoagent.modules.ai_brain.regime import get_latest_regime, refresh_global_regime
 from cryptoagent.modules.ai_brain.review import AiQuotaError, generate_daily_review
@@ -40,6 +41,14 @@ async def run_backtest(
             detail={
                 "code": "unknown_strategy",
                 "message": f"Unknown strategy. Available: {sorted(STRATEGY_REGISTRY.keys())}",
+            },
+        )
+    if body.symbol.upper() not in GLOBAL_LIQUID_SYMBOLS:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "symbol_not_whitelisted_globally",
+                "message": f"Only liquid pairs {sorted(GLOBAL_LIQUID_SYMBOLS)} are permitted.",
             },
         )
     policy = await get_fee_policy(db, user.plan_tier)

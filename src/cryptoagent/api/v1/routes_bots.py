@@ -35,15 +35,21 @@ from cryptoagent.api.v1.schemas import (
     TickResponse,
     TriggerTickRequest,
 )
+from cryptoagent.core.config import GLOBAL_LIQUID_SYMBOLS
 from cryptoagent.models.tables import AuditLog, BotInstance, ExchangeAccount, Fill, Order, User
 from cryptoagent.modules.backtest.engine import BacktestConfig, run_backtest_with_oos
 from cryptoagent.modules.billing.service import get_fee_policy
+from cryptoagent.modules.billing.subscriptions import (
+    STRATEGY_MIN_TIER,
+    TIER_ENTITLEMENTS,
+    TIER_RANK,
+)
 from cryptoagent.modules.iam.service import record_audit_log
 from cryptoagent.modules.strategy.base import (
-    BACKTEST_ONLY_STRATEGIES,
     STRATEGY_DEFAULT_RISK,
     STRATEGY_REGISTRY,
 )
+from pydantic import BaseModel
 
 router = APIRouter(tags=["bots-and-market"])
 _CATALOG_CACHE: dict[str, tuple[float, list[StrategyCatalogItem]]] = {}
@@ -255,7 +261,8 @@ async def list_strategies(
                 default_timeframe=sp["default_timeframe"],
                 default_market_type=sp["default_market_type"],
                 default_risk=def_risk,
-                backtest_only=sp["name"] in BACKTEST_ONLY_STRATEGIES,
+                backtest_only=False,
+                required_tier=STRATEGY_MIN_TIER.get(sp["name"], "free"),
             )
         )
 
@@ -434,22 +441,67 @@ async def create_bot(
             },
         )
 
-    if body.mode in ("testnet", "live") and body.strategy_name in BACKTEST_ONLY_STRATEGIES:
+    if body.symbol.upper() not in GLOBAL_LIQUID_SYMBOLS:
         raise HTTPException(
             status_code=400,
             detail={
-                "code": "strategy_backtest_only",
+                "code": "symbol_not_whitelisted_globally",
                 "message": (
-                    f"Strategy '{body.strategy_name}' requires synchronized Spot+Perp dual-leg "
-                    "execution; use Backtest Lab or Paper mode."
+                    f"安全风控拦截：仅允许高流动性主流币交易对 {sorted(GLOBAL_LIQUID_SYMBOLS)}，严禁接入低流动性山寨币。"
                 ),
             },
         )
 
+    if body.strategy_name == "grid_neutral":
+        raw_step = Decimal(str((body.params_json or {}).get("step_pct", "0.015") or "0.015"))
+        if raw_step < Decimal("0.012"):
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "grid_step_too_small_for_fees",
+                    "message": "网格步长不得低于 1.2% (0.012)，否则双边交易手续费与滑点将侵蚀网格利润。",
+                },
+            )
+
+    if body.mode in ("testnet", "live") and user.role != "admin":
+        req_tier = STRATEGY_MIN_TIER.get(body.strategy_name, "free")
+        if TIER_RANK.get(user.plan_tier, 0) < TIER_RANK.get(req_tier, 0):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "plan_upgrade_required_for_strategy",
+                    "message": (
+                        f"实盘/测试网部署「{body.strategy_name}」需升级至 {req_tier.upper()} 套餐"
+                        f"（当前为 {user.plan_tier.upper()}；您可切换为 Paper 模拟盘免费体验）。"
+                    ),
+                },
+            )
+        ent = TIER_ENTITLEMENTS.get(user.plan_tier, TIER_ENTITLEMENTS["free"])
+        allowed_tfs = set(ent.get("live_timeframes", ["4h"]))  # type: ignore[arg-type]
+        if body.strategy_name != "ping_pong_demo" and body.timeframe not in allowed_tfs:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "plan_upgrade_required_for_timeframe",
+                    "message": (
+                        f"{user.plan_tier.upper()} 套餐实盘仅开放 {', '.join(sorted(allowed_tfs))} 周期，"
+                        "升级 PRO / VIP 即可解锁 15m / 30m / 1h 灵敏周期（Paper 模拟盘不限周期）。"
+                    ),
+                },
+            )
+
     merged_risk = dict(body.risk_config_json or {})
+    merged_risk["allowed_symbols"] = sorted(GLOBAL_LIQUID_SYMBOLS)
     for k, v in STRATEGY_DEFAULT_RISK.get(body.strategy_name, {}).items():
         if k not in merged_risk or merged_risk[k] in (None, ""):
             merged_risk[k] = str(v)
+    if (
+        body.mode in ("testnet", "live")
+        and user.role != "admin"
+        and user.plan_tier == "free"
+        and body.strategy_name != "ping_pong_demo"
+    ):
+        merged_risk["trailing_stop_pct"] = "0"
 
     bot = BotInstance(
         user_id=user.id,
@@ -617,6 +669,39 @@ async def kill_bot_endpoint(
     return BotResponse.model_validate(bot)
 
 
+class AiShelterToggleReq(BaseModel):
+    enabled: bool
+
+
+@router.put("/bots/ai-shelter")
+async def toggle_all_bots_ai_shelter(
+    body: AiShelterToggleReq,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """One-click toggle on OverviewPage allowing AI Macro Firewall to auto-halve/halt risky entries."""
+    bots = list(
+        (await db.execute(select(BotInstance).where(BotInstance.user_id == user.id)))
+        .scalars()
+        .all()
+    )
+    for b in bots:
+        rc = dict(b.risk_config_json or {})
+        rc["respect_ai_regime"] = bool(body.enabled)
+        b.risk_config_json = rc
+    await record_audit_log(
+        db,
+        user_id=user.id,
+        action="toggle_ai_macro_shelter",
+        resource=f"user:{user.id}",
+        ip_addr=get_client_ip(request),
+        metadata={"enabled": body.enabled, "updated_bots": len(bots)},
+    )
+    await db.commit()
+    return {"enabled": body.enabled, "updated_bots": len(bots)}
+
+
 @router.post("/bots/{bot_id}/trigger-tick", response_model=TickResponse)
 async def trigger_tick(
     bot_id: uuid.UUID,
@@ -625,6 +710,15 @@ async def trigger_tick(
     db: AsyncSession = Depends(get_db),
     container: AppContainer = Depends(get_container),
 ) -> TickResponse:
+    enforce_cd = container.settings.enforce_manual_tick_cooldown_in_test or (
+        container.settings.enable_background_loop and container.settings.app_env != "test"
+    )
+    if body is not None and body.force_side in ("buy", "sell") and enforce_cd:
+        await container.rate_limiter.check(
+            f"manual_tick:{user.id}",
+            max_requests=max(1, int(container.settings.manual_tick_max_per_10s)),
+            window_seconds=10,
+        )
     bot = await db.scalar(
         select(BotInstance).where(BotInstance.id == bot_id, BotInstance.user_id == user.id)
     )

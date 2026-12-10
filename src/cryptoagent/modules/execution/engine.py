@@ -713,8 +713,75 @@ class ExecutionEngine:
             await session.commit()
             return TickResult(bot.id, False, bot.state, risk_decision.reason)
 
+        is_closing_trade = (position_qty > 0 and signal.side == "sell") or (
+            position_qty < 0 and signal.side == "buy"
+        )
+        effective_reduce_only = risk_decision.reduce_only_enforced or (
+            is_closing_trade and bot.market_type == "perp"
+        )
+        exec_qty = (
+            min(risk_decision.adjusted_qty, abs(position_qty))
+            if is_closing_trade and signal.reason.startswith(("sl_", "tp_", "trailing_", "dca_", "carry_exit"))
+            else risk_decision.adjusted_qty
+        )
+
+        # Quant Safeguard: before executing a live/testnet Perp closing order, verify actual exchange position
+        # when the CEX client exposes `fetch_positions` so manual user closes on Binance/OKX App NEVER flip into a naked reverse position!
+        if is_closing_trade and bot.mode in ("testnet", "live") and bot.market_type == "perp":
+            probe_creds = decrypt_account_credentials(account, self._vault)
+            try:
+                probe_client = self._cex_adapter._build_client(
+                    exchange=account.exchange,
+                    creds=probe_creds,
+                    is_testnet=account.is_testnet,
+                    market_type="perp",
+                )
+                try:
+                    has_fetch_pos = hasattr(probe_client, "fetch_positions")
+                finally:
+                    if hasattr(probe_client, "close"):
+                        await probe_client.close()
+                if has_fetch_pos:
+                    live_ex_qty = await self._cex_adapter.get_position_qty(
+                        account.id,
+                        bot.symbol,
+                        exchange=account.exchange,
+                        is_testnet=account.is_testnet,
+                        market_type="perp",
+                        creds=probe_creds,
+                    )
+                    same_dir = (position_qty > 0 and live_ex_qty > 0) or (
+                        position_qty < 0 and live_ex_qty < 0
+                    )
+                    if not same_dir or live_ex_qty == 0:
+                        synced_params = dict(bot.params_json or {})
+                        synced_params["_runtime_entry_price"] = "0"
+                        synced_params["_runtime_peak_price"] = "0"
+                        synced_params["_runtime_trough_price"] = "0"
+                        bot.params_json = synced_params
+                        await record_audit_log(
+                            session,
+                            user_id=user.id,
+                            action="cex_position_drift_blocked_naked_reverse",
+                            resource=f"bot:{bot.id}",
+                            metadata={
+                                "local_qty": str(position_qty),
+                                "exchange_qty": str(live_ex_qty),
+                                "blocked_side": signal.side,
+                            },
+                        )
+                        await session.commit()
+                        return TickResult(
+                            bot.id, False, bot.state, "exchange_position_already_flat_synced"
+                        )
+                    if abs(live_ex_qty) < exec_qty:
+                        exec_qty = abs(live_ex_qty)
+            finally:
+                del probe_creds
+
         policy = await get_fee_policy(session, user.plan_tier)
-        estimated_notional = risk_decision.adjusted_qty * mark_price
+        is_stop_loss_close = is_closing_trade and signal.reason.startswith("sl_triggered")
+        estimated_notional = exec_qty * mark_price
         estimated_hold = calculate_platform_fee(
             estimated_notional * _HOLD_SLIPPAGE_BUFFER, policy
         )
@@ -730,7 +797,7 @@ class ExecutionEngine:
             symbol=bot.symbol,
             side=signal.side,
             order_type="market",
-            qty=risk_decision.adjusted_qty,
+            qty=exec_qty,
             price=mark_price,
             platform_fee_held=estimated_hold,
             status="new",
@@ -773,8 +840,9 @@ class ExecutionEngine:
         # 2. Decrypt user API key strictly inside execution boundary
         creds = decrypt_account_credentials(account, self._vault)
 
-        # 3. Execute on selected adapter (Paper or real CCXT CEX) with Broker Tag
+        # 3. Execute on selected adapter (Paper or real CCXT CEX) with Broker Tag & mandatory reduce_only on Perp closes
         leverage = max(1, int((bot.risk_config_json or {}).get("leverage", 1) or 1))
+        protective_sl_order_id: str | None = None
         try:
             result = await adapter.place_order(
                 OrderRequest(
@@ -783,11 +851,11 @@ class ExecutionEngine:
                     symbol=bot.symbol,
                     side=signal.side,
                     order_type="market",
-                    qty=risk_decision.adjusted_qty,
+                    qty=exec_qty,
                     price=mark_price,
                     client_order_id=client_order_id,
                     broker_id=broker_id,
-                    reduce_only=risk_decision.reduce_only_enforced,
+                    reduce_only=effective_reduce_only,
                     is_testnet=account.is_testnet,
                     market_type=bot.market_type,
                     leverage=leverage,
@@ -795,6 +863,76 @@ class ExecutionEngine:
                 ),
                 mark_price=mark_price,
             )
+            # VIP Dual-Leg Delta-Neutral Carry Hedge: synchronize Perp short hedge leg when opening/closing funding_carry on CEX
+            if (
+                bot.strategy_name == "funding_carry"
+                and bot.mode in ("testnet", "live")
+                and result.filled_qty > 0
+            ):
+                hedge_side = "sell" if signal.side == "buy" else "buy"
+                hedge_cid, _ = build_broker_client_order_id(
+                    account.exchange, self._settings.broker_ids
+                )
+                try:
+                    await adapter.place_order(
+                        OrderRequest(
+                            exchange_account_id=account.id,
+                            exchange=account.exchange,
+                            symbol=bot.symbol,
+                            side=hedge_side,
+                            order_type="market",
+                            qty=result.filled_qty,
+                            price=mark_price,
+                            client_order_id=hedge_cid,
+                            broker_id=broker_id,
+                            reduce_only=(signal.side == "sell"),
+                            is_testnet=account.is_testnet,
+                            market_type="perp",
+                            leverage=leverage,
+                            creds=creds,
+                        ),
+                        mark_price=mark_price,
+                    )
+                except Exception as hedge_exc:
+                    logger.warning("funding_carry perp hedge leg warning on %s: %s", bot.id, hedge_exc)
+
+            # Native Exchange STOP_MARKET (reduceOnly=True) hard stop-loss protection against flash-crash wick slippage
+            has_explicit_sl = "stop_loss_pct" in (bot.risk_config_json or {})
+            sl_guard_pct = (
+                self._effective_risk_pct(bot, "stop_loss_pct") if has_explicit_sl else Decimal("0")
+            )
+            if (
+                bot.mode in ("testnet", "live")
+                and bot.market_type == "perp"
+                and not is_closing_trade
+                and result.filled_qty > 0
+                and sl_guard_pct > 0
+            ):
+                entry_ref = (
+                    result.avg_fill_price
+                    if (result.avg_fill_price and result.avg_fill_price > 0)
+                    else mark_price
+                )
+                pos_side = "long" if signal.side == "buy" else "short"
+                stop_px = (
+                    entry_ref * (Decimal("1") - sl_guard_pct / Decimal("100"))
+                    if pos_side == "long"
+                    else entry_ref * (Decimal("1") + sl_guard_pct / Decimal("100"))
+                ).quantize(Decimal("0.01"))
+                sl_cid, _ = build_broker_client_order_id(
+                    account.exchange, self._settings.broker_ids
+                )
+                protective_sl_order_id = await self._cex_adapter.place_stop_loss_order(
+                    exchange=account.exchange,
+                    symbol=bot.symbol,
+                    position_side=pos_side,
+                    qty=result.filled_qty,
+                    stop_price=stop_px,
+                    client_order_id=sl_cid,
+                    is_testnet=account.is_testnet,
+                    market_type="perp",
+                    creds=creds,
+                )
         except CexAdapterError as err:
             if err.code == "exchange_order_timeout":
                 # Exchange MAY have accepted the order: keep fee hold frozen & reconcile via CID!
@@ -849,7 +987,7 @@ class ExecutionEngine:
         finally:
             del creds
 
-        # 4. Settle fills, capture fees, and release unused hold if terminal
+        # 4. Settle fills, capture fees (0 platform fee on stop-loss anti-churn protection!), and release unused hold
         await settle_order_result(
             session,
             order=order,
@@ -858,12 +996,17 @@ class ExecutionEngine:
             account=account,
             result=result,
             broker_id=broker_id,
+            waive_platform_fee=is_stop_loss_close,
         )
 
         # 5. Update runtime entry, peak, trough, cooldown & grid anchor tracking
         if result.filled_qty > 0:
             fill_px = result.avg_fill_price if result.avg_fill_price > 0 else mark_price
             updated_params = dict(bot.params_json or {})
+            if protective_sl_order_id:
+                updated_params["_runtime_exchange_sl_order_id"] = protective_sl_order_id
+            elif is_closing_trade:
+                updated_params.pop("_runtime_exchange_sl_order_id", None)
             prev_entry = Decimal(str(updated_params.get("_runtime_entry_price", 0) or 0))
             prev_peak = Decimal(str(updated_params.get("_runtime_peak_price", 0) or 0))
             prev_trough = Decimal(str(updated_params.get("_runtime_trough_price", 0) or 0))

@@ -54,6 +54,7 @@ async def settle_order_result(
     account: ExchangeAccount,
     result: OrderResult,
     broker_id: str | None,
+    waive_platform_fee: bool = False,
 ) -> SettlementOutcome:
     """Idempotently persist new fills, capture exact fees, and release hold on terminal status."""
     policy = await get_fee_policy(session, user.plan_tier)
@@ -92,18 +93,35 @@ async def settle_order_result(
             fill_notional = (delta_qty * fill_res.price).quantize(Decimal("0.00000001"))
             fill_ex_fee = (fill_res.exchange_fee * ratio).quantize(Decimal("0.00000001"))
 
-        actual_fee = calculate_platform_fee(fill_notional, policy)
-        entry = await capture_for_fill(
-            session,
-            user_id=user.id,
-            order_id=order.id,
-            exchange=account.exchange,
-            exchange_fill_id=fill_res.exchange_fill_id,
-            amount=actual_fee,
-            broker_id_used=broker_id,
-        )
-        newly_captured += entry.amount
-        order.platform_fee_captured = order.platform_fee_captured + entry.amount
+        standard_fee = calculate_platform_fee(fill_notional, policy)
+        if waive_platform_fee:
+            actual_fee = Decimal("0")
+            charged_amount = Decimal("0")
+            await record_audit_log(
+                session,
+                user_id=user.id,
+                action="stop_loss_fee_waived",
+                resource=f"order:{order.id}",
+                metadata={
+                    "bot_id": str(bot.id),
+                    "symbol": order.symbol,
+                    "waived_credits": str(standard_fee),
+                },
+            )
+        else:
+            actual_fee = standard_fee
+            entry = await capture_for_fill(
+                session,
+                user_id=user.id,
+                order_id=order.id,
+                exchange=account.exchange,
+                exchange_fill_id=fill_res.exchange_fill_id,
+                amount=actual_fee,
+                broker_id_used=broker_id,
+            )
+            charged_amount = entry.amount
+        newly_captured += charged_amount
+        order.platform_fee_captured = order.platform_fee_captured + charged_amount
         session.add(
             Fill(
                 order_id=order.id,
@@ -113,7 +131,7 @@ async def settle_order_result(
                 price=fill_res.price,
                 quote_notional=fill_notional,
                 exchange_fee=fill_ex_fee,
-                platform_fee_charged=entry.amount,
+                platform_fee_charged=charged_amount,
                 filled_at=fill_res.filled_at,
             )
         )

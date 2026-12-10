@@ -83,6 +83,8 @@ export interface FeePolicy {
   reduce_only_threshold: string;
   max_active_bots: number;
   max_llm_calls_day: number;
+  monthly_credits?: string;
+  yearly_credits?: string;
 }
 
 export interface StrategyCatalogItem {
@@ -101,6 +103,7 @@ export interface StrategyCatalogItem {
   default_market_type?: string;
   default_risk?: Record<string, string>;
   backtest_only?: boolean;
+  required_tier?: "free" | "pro" | "vip" | string;
 }
 
 export interface BotInstance {
@@ -295,6 +298,27 @@ export interface PortfolioSummary {
   total_fills: number;
   win_rate_pct: string;
   equity_curve: { step: number; equity: number }[];
+  btc_benchmark_curve?: { step: number; equity: number }[];
+  portfolio_return_pct?: string;
+  btc_return_pct?: string;
+  alpha_vs_btc_pct?: string;
+  risk_overview?: {
+    daily_loss_usd: string;
+    max_daily_loss_limit_usd: string;
+    daily_drawdown_bar_pct: number;
+    max_configured_leverage: number;
+    ai_shelter_enabled: boolean;
+    ai_interceptions_7d: number;
+    stop_loss_fees_waived_count: number;
+    stop_loss_fees_waived_credits: string;
+  };
+  paper_graduation?: {
+    backtests_count: number;
+    paper_fills_count: number;
+    eligible: boolean;
+    claimed: boolean;
+    reward_credits: string;
+  };
 }
 
 export interface ActiveSession {
@@ -374,6 +398,12 @@ export interface SubscriptionPlanOption {
   commission_bps: string;
   max_active_bots: number;
   max_llm_calls_day: number;
+  live_timeframes?: string[];
+  max_live_exchanges?: number;
+  trailing_stop_live?: boolean;
+  funding_carry_live?: boolean;
+  win_or_extend?: boolean;
+  perks_zh?: string[];
 }
 
 export interface AdminOverview {
@@ -758,6 +788,11 @@ export const api = {
     ),
   killBot: (id: string) => apiRequest<BotInstance>(`/bots/${id}/kill`, { method: "POST" }),
   killAllBots: () => apiRequest<{ killed_count: number }>("/bots/kill-all", { method: "POST" }),
+  toggleAiShelter: (enabled: boolean) =>
+    apiRequest<{ enabled: boolean; updated_bots: number }>("/bots/ai-shelter", {
+      method: "PUT",
+      body: JSON.stringify({ enabled }),
+    }),
   reconcileOrders: () => apiRequest<ReconcileResponse>("/bots/reconcile", { method: "POST" }),
   triggerTick: (id: string, body?: { force_side?: "buy" | "sell"; force_qty?: string }) =>
     apiRequest<TickResponse>(`/bots/${id}/trigger-tick`, {
@@ -851,6 +886,18 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ plan_tier, billing_cycle }),
     }),
+  claimPaperGraduation: () =>
+    apiRequest<{ claimed: boolean; reward_credits: string; balance_after: string }>(
+      "/billing/claim-paper-graduation",
+      { method: "POST" }
+    ),
+  claimWinOrExtend: () =>
+    apiRequest<{
+      extended: boolean;
+      extended_days: number;
+      new_expires_at: string;
+      cycle_realized_pnl_usd: string;
+    }>("/billing/claim-win-or-extend", { method: "POST" }),
   adminOverview: () => apiRequest<AdminOverview>("/admin/overview"),
   adminUsersDetail: () => apiRequest<AdminUserDetail[]>("/admin/users/detail"),
   adminSetUserStatus: (userId: string, status: "active" | "suspended", ban_reason?: string) =>
@@ -928,6 +975,8 @@ export const api = {
       reduce_only_threshold: string;
       max_active_bots: number;
       max_llm_calls_day: number;
+      monthly_credits?: string;
+      yearly_credits?: string;
     }
   ) =>
     apiRequest<FeePolicy>(`/admin/fee-policies/${planTier}`, {

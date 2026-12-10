@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -23,10 +23,14 @@ from cryptoagent.api.deps import (
 )
 from cryptoagent.api.v1.schemas import FlexibleEmail
 from cryptoagent.models.tables import (
+    AuditLog,
+    BacktestRun,
     BotInstance,
     CreditAccount,
     DepositOrder,
+    Fill,
     LedgerEntry,
+    Order,
     RebateAccount,
     RefreshToken,
     SubscriptionOrder,
@@ -34,9 +38,14 @@ from cryptoagent.models.tables import (
     UnmatchedChainTx,
     User,
 )
-from cryptoagent.modules.billing.service import BillingError, InsufficientCreditsError
+from cryptoagent.modules.billing.service import (
+    BillingError,
+    InsufficientCreditsError,
+    topup_credits,
+)
 from cryptoagent.modules.billing.subscriptions import (
-    PLAN_CATALOG,
+    apply_win_or_extend_protection,
+    get_live_plan_options,
     subscribe_plan_with_credits,
 )
 from cryptoagent.modules.billing.trial_balance import compute_trial_balance
@@ -58,7 +67,10 @@ from cryptoagent.modules.deposits.service import (
 )
 from cryptoagent.modules.iam.service import record_audit_log
 from cryptoagent.modules.notifications.service import DEFAULT_ALERT_PREFS, send_telegram_message
-from cryptoagent.modules.portfolio.service import compute_user_portfolio
+from cryptoagent.modules.portfolio.service import (
+    compute_account_risk_stats,
+    compute_user_portfolio,
+)
 
 router = APIRouter(tags=["p0-p1-commercial"])
 
@@ -187,7 +199,11 @@ async def create_deposit_order_route(
     )
     try:
         order = await create_deposit_order(
-            db, user=user, requested_amount=body.requested_amount, settings=container.settings
+            db,
+            user=user,
+            requested_amount=body.requested_amount,
+            settings=container.settings,
+            client_ip=ip,
         )
     except DepositError as err:
         raise HTTPException(
@@ -369,6 +385,128 @@ async def get_portfolio_summary(
     summary = await compute_user_portfolio(
         db, user_id=user.id, market_hub=container.market_hub, mode=clean_mode
     )
+    # Build BTC Buy-and-Hold ($10,000 base) benchmark curve over the exact equity curve length
+    n_pts = max(2, len(summary.equity_curve))
+    btc_bars = container.market_hub.get_candles("BTC/USDT", limit=max(24, n_pts))
+    btc_closes = [float(c.close) for c in btc_bars if float(c.close) > 0]
+    if len(btc_closes) >= 2:
+        step_idx = (len(btc_closes) - 1) / float(n_pts - 1)
+        sampled_btc = [btc_closes[min(len(btc_closes) - 1, int(round(i * step_idx)))] for i in range(n_pts)]
+        base_btc = sampled_btc[0] if sampled_btc[0] > 0 else 1.0
+        btc_benchmark_curve = [
+            {"step": float(i), "equity": round(10000.0 * (px / base_btc), 2)}
+            for i, px in enumerate(sampled_btc)
+        ]
+        btc_ret_pct = round((sampled_btc[-1] - base_btc) / base_btc * 100.0, 2)
+    else:
+        btc_benchmark_curve = [{"step": 0.0, "equity": 10000.0}, {"step": 1.0, "equity": 10000.0}]
+        btc_ret_pct = 0.0
+
+    port_ret_pct = round(float(summary.total_pnl_usd) / 10000.0 * 100.0, 2)
+    alpha_vs_btc_pct = round(port_ret_pct - btc_ret_pct, 2)
+
+    # Real user bots risk telemetry + 7-day AI Firewall & Stop-Loss Fee Waiver stats
+    user_bots = list(
+        (await db.execute(select(BotInstance).where(BotInstance.user_id == user.id))).scalars().all()
+    )
+    max_daily_limit = Decimal("0")
+    max_lev = 1
+    ai_shelter_on = True
+    for b in user_bots:
+        rc = b.risk_config_json or {}
+        dl = Decimal(str(rc.get("max_daily_loss_usd", 0) or 0))
+        if dl > max_daily_limit:
+            max_daily_limit = dl
+        lv = int(rc.get("leverage", 1) or 1) if b.market_type == "perp" else 1
+        if lv > max_lev:
+            max_lev = lv
+        if rc.get("respect_ai_regime") is False:
+            ai_shelter_on = False
+    if max_daily_limit <= 0:
+        max_daily_limit = Decimal("500")
+
+    risk_live = await compute_account_risk_stats(
+        db,
+        user_id=user.id,
+        mode=clean_mode or "all",
+        market_hub=container.market_hub,
+    )
+    daily_loss_val = Decimal(str(risk_live["daily_loss_usd"]))
+    dd_bar_pct = float(
+        min(Decimal("100"), (daily_loss_val / max_daily_limit * Decimal("100")))
+        if max_daily_limit > 0
+        else Decimal("0")
+    )
+
+    since_7d = datetime.now(UTC) - timedelta(days=7)
+    ai_block_logs = list(
+        (
+            await db.execute(
+                select(AuditLog).where(
+                    AuditLog.user_id == user.id,
+                    AuditLog.created_at >= since_7d,
+                    AuditLog.action.in_(
+                        [
+                            "bot_enter_reduce_only",
+                            "cex_position_drift_blocked_naked_reverse",
+                            "toggle_ai_macro_shelter",
+                        ]
+                    ),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    waived_logs = list(
+        (
+            await db.execute(
+                select(AuditLog).where(
+                    AuditLog.user_id == user.id,
+                    AuditLog.action == "stop_loss_fee_waived",
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    waived_total = sum(
+        (
+            Decimal(str((lg.metadata_json or {}).get("waived_credits", "0") or "0"))
+            for lg in waived_logs
+        ),
+        Decimal("0"),
+    )
+
+    # Paper Simulation Graduation Progress (1 OOS backtest + 2 Paper fills -> 5.00 Credits fuel bonus)
+    bt_cnt = int(
+        (
+            await db.scalar(
+                select(func.count()).select_from(BacktestRun).where(BacktestRun.user_id == user.id)
+            )
+        )
+        or 0
+    )
+    paper_fills_cnt = int(
+        (
+            await db.scalar(
+                select(func.count())
+                .select_from(Fill)
+                .join(Order, Fill.order_id == Order.id)
+                .join(BotInstance, Order.bot_id == BotInstance.id)
+                .where(Order.user_id == user.id, BotInstance.mode == "paper")
+            )
+        )
+        or 0
+    )
+    grad_claimed = (
+        await db.scalar(
+            select(LedgerEntry.id).where(
+                LedgerEntry.idempotency_key == f"paper_grad_bonus:{user.id}"
+            )
+        )
+    ) is not None
+
     return {
         "mode": clean_mode or "all",
         "realized_pnl_usd": str(summary.realized_pnl_usd),
@@ -380,12 +518,33 @@ async def get_portfolio_summary(
         "total_fills": summary.total_fills,
         "win_rate_pct": str(summary.win_rate_pct),
         "equity_curve": summary.equity_curve,
+        "btc_benchmark_curve": btc_benchmark_curve,
+        "portfolio_return_pct": f"{port_ret_pct:+.2f}",
+        "btc_return_pct": f"{btc_ret_pct:+.2f}",
+        "alpha_vs_btc_pct": f"{alpha_vs_btc_pct:+.2f}",
         "expectancy_usd": str(summary.expectancy_usd),
         "profit_factor": str(summary.profit_factor),
         "max_drawdown_pct": str(summary.max_drawdown_pct),
         "long_realized_pnl_usd": str(summary.long_realized_pnl_usd),
         "short_realized_pnl_usd": str(summary.short_realized_pnl_usd),
         "closed_trades": summary.closed_trades,
+        "risk_overview": {
+            "daily_loss_usd": f"{daily_loss_val:.2f}",
+            "max_daily_loss_limit_usd": f"{max_daily_limit:.2f}",
+            "daily_drawdown_bar_pct": round(dd_bar_pct, 1),
+            "max_configured_leverage": max_lev,
+            "ai_shelter_enabled": ai_shelter_on,
+            "ai_interceptions_7d": len(ai_block_logs),
+            "stop_loss_fees_waived_count": len(waived_logs),
+            "stop_loss_fees_waived_credits": f"{waived_total:.4f}",
+        },
+        "paper_graduation": {
+            "backtests_count": bt_cnt,
+            "paper_fills_count": paper_fills_cnt,
+            "eligible": bt_cnt >= 1 and paper_fills_cnt >= 2 and not grad_claimed,
+            "claimed": grad_claimed,
+            "reward_credits": "5.00",
+        },
     }
 
 
@@ -393,18 +552,101 @@ async def get_portfolio_summary(
 
 
 @router.get("/billing/plans")
-async def list_subscription_plans() -> list[dict[str, Any]]:
-    return [
-        {
-            "plan_tier": opt.plan_tier,
-            "monthly_credits": str(opt.monthly_credits),
-            "yearly_credits": str(opt.yearly_credits),
-            "commission_bps": str(opt.commission_bps),
-            "max_active_bots": opt.max_active_bots,
-            "max_llm_calls_day": opt.max_llm_calls_day,
-        }
-        for opt in PLAN_CATALOG.values()
-    ]
+async def list_subscription_plans(
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    return await get_live_plan_options(db)
+
+
+@router.post("/billing/claim-paper-graduation", status_code=201)
+async def claim_paper_graduation_bonus(
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    """Anti-Churn #4: Reward 5.00 Fuel Credits once user completes >=1 OOS backtest & >=2 Paper fills."""
+    ip = get_client_ip(request) or str(user.id)
+    if container.settings.app_env != "test":
+        await container.rate_limiter.check(f"paper_grad_ip:{ip}", max_requests=2, window_seconds=86400)
+
+    idem_key = f"paper_grad_bonus:{user.id}"
+    already = await db.scalar(select(LedgerEntry).where(LedgerEntry.idempotency_key == idem_key))
+    if already is not None:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "paper_graduation_already_claimed", "message": "模拟盘毕业 5 Credits 燃料体验金已领取过"},
+        )
+
+    bt_cnt = int(
+        (
+            await db.scalar(
+                select(func.count()).select_from(BacktestRun).where(BacktestRun.user_id == user.id)
+            )
+        )
+        or 0
+    )
+    paper_fills_cnt = int(
+        (
+            await db.scalar(
+                select(func.count())
+                .select_from(Fill)
+                .join(Order, Fill.order_id == Order.id)
+                .join(BotInstance, Order.bot_id == BotInstance.id)
+                .where(Order.user_id == user.id, BotInstance.mode == "paper")
+            )
+        )
+        or 0
+    )
+    if bt_cnt < 1 or paper_fills_cnt < 2:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "paper_graduation_incomplete",
+                "message": f"请先完成至少 1 次 OOS 回测（当前 {bt_cnt}/1）及 2 笔 Paper 模拟成交（当前 {paper_fills_cnt}/2）即可领取 5 Credits 实盘燃料金。",
+            },
+        )
+
+    entry = await topup_credits(
+        db,
+        user_id=user.id,
+        amount=Decimal("5.00000000"),
+        idempotency_key=idem_key,
+        rebate_rate=Decimal("0"),  # Promotional fuel voucher does not trigger referral cash-out loops!
+        commit=False,
+    )
+    await record_audit_log(
+        db,
+        user_id=user.id,
+        action="claim_paper_graduation_bonus",
+        resource=f"user:{user.id}",
+        ip_addr=ip,
+        metadata={"reward_credits": "5.00000000", "backtests": bt_cnt, "paper_fills": paper_fills_cnt},
+    )
+    await db.commit()
+    return {
+        "claimed": True,
+        "reward_credits": "5.00",
+        "balance_after": str(entry.balance_after),
+    }
+
+
+@router.post("/billing/claim-win-or-extend")
+async def claim_win_or_extend_route(
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Anti-Churn #5: PRO/VIP members in net realized drawdown receive +30 days free extension."""
+    try:
+        return await apply_win_or_extend_protection(
+            db, user=user, ip_addr=get_client_ip(request), commit=True
+        )
+    except BillingError as err:
+        raise HTTPException(
+            status_code=err.status_code,
+            detail={"code": err.code, "message": err.message},
+        ) from err
 
 
 @router.post("/billing/subscribe", status_code=201)

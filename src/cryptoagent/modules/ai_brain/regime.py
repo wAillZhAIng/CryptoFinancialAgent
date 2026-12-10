@@ -48,6 +48,10 @@ def extract_market_features(market_hub: MarketDataHub) -> dict[str, Any]:
         dd_from_high_pct = 0.0
 
     btc_ticker = next((t for t in tickers if t.symbol == "BTC/USDT"), None)
+    try:
+        raw_funding = float(market_hub.get_funding_rate("BTC/USDT"))
+    except Exception:
+        raw_funding = 0.0001
     return {
         "market_source": market_hub.active_source,
         "btc_price": float(btc_ticker.price) if btc_ticker else 95000.0,
@@ -56,7 +60,48 @@ def extract_market_features(market_hub: MarketDataHub) -> dict[str, Any]:
         "btc_trend_slope_pct": round(trend_slope_pct, 3),
         "btc_daily_vol_pct": round(daily_vol_pct, 2),
         "btc_drawdown_from_high_pct": round(dd_from_high_pct, 2),
+        "btc_funding_rate_8h_pct": round(raw_funding * 100.0, 4),
     }
+
+
+def enrich_regime_actionable_plan(
+    regime: str, risk_mode: str, features: dict[str, Any]
+) -> dict[str, Any]:
+    """Attach white-box strategy guidance & active RiskFirewall behavior to features_json."""
+    reg = regime.upper()
+    mode = risk_mode.upper()
+    funding_pct = float(features.get("btc_funding_rate_8h_pct", 0.01) or 0.01)
+
+    if mode == "HALT_ALL" or reg == "HIGH_RISK":
+        rec_strat = "funding_carry" if funding_pct > 0 else "dca_smart"
+        rec_title = (
+            "期现资金费率套利 (Delta-Neutral 无方向吃息)"
+            if rec_strat == "funding_carry"
+            else "ATR 风险预算分批定投 (低位防守)"
+        )
+        action_zh = "极端高危避险已激活：名下运行机器人自动切为「只平仓不加仓 (Reduce-Only)」，阻断暴跌接刀风险"
+    elif mode == "HALT_LONG" or reg == "BEARISH":
+        rec_strat = "dca_smart"
+        rec_title = "ATR 风险预算分批定投 / 合约顺势空头"
+        action_zh = "空头防逆势保护已激活：防火墙自动拦截新开多单 (HALT_LONG)，仅放行平仓与顺势对冲"
+    elif mode == "DEFENSIVE":
+        rec_strat = "grid_neutral"
+        rec_title = "ATR 自适应箱体网格 (半仓防守吃震荡)"
+        action_zh = "高波动防守降仓已激活：名下所有机器人新开仓单量自动下调 50%，压缩单次止损敞口"
+    elif reg == "BULLISH":
+        rec_strat = "simple_momentum"
+        rec_title = "多周期趋势突破 (BTC Momentum V4)"
+        action_zh = "顺势多头环境：硬风控单笔上限与每日最大回撤红线实时守护中，标准仓位放行"
+    else:
+        rec_strat = "grid_neutral"
+        rec_title = "ATR 自适应箱体网格 (震荡高胜率收息)"
+        action_zh = "横盘震荡环境：适合网格与波段均值回归，硬风控单笔与回撤护栏实时守护中"
+
+    out = dict(features)
+    out["recommended_strategy"] = rec_strat
+    out["recommended_strategy_title_zh"] = rec_title
+    out["protective_action_zh"] = action_zh
+    return out
 
 
 def classify_quant_fallback(features: dict[str, Any]) -> dict[str, Any]:
@@ -154,6 +199,9 @@ async def refresh_global_regime(
                 provider = "openai_compat"
                 model_name = settings.llm_model
 
+    enriched_features = enrich_regime_actionable_plan(
+        decision["regime"], decision["risk_mode"], features
+    )
     snapshot = AiRegimeSnapshot(
         regime=decision["regime"],
         risk_mode=decision["risk_mode"],
@@ -161,7 +209,7 @@ async def refresh_global_regime(
         provider=provider,
         model_name=model_name,
         summary=decision["summary"],
-        features_json=features,
+        features_json=enriched_features,
     )
     session.add(snapshot)
     await session.commit()
@@ -184,5 +232,11 @@ async def get_latest_regime(
         if created.tzinfo is None:
             created = created.replace(tzinfo=UTC)
         if (datetime.now(UTC) - created).total_seconds() <= max_age:
+            if not (latest.features_json or {}).get("recommended_strategy"):
+                latest.features_json = enrich_regime_actionable_plan(
+                    latest.regime, latest.risk_mode, dict(latest.features_json or extract_market_features(market_hub))
+                )
+                await session.commit()
+                await session.refresh(latest)
             return latest
     return await refresh_global_regime(session, market_hub=market_hub, settings=settings)

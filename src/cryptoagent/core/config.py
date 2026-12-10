@@ -14,6 +14,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 _DEFAULT_DEV_JWT_SECRET = "dev-only-change-before-prod-7f9a2c4e8b1d6f3a9c5e2b8d4a1f6e3c"
 _DEFAULT_DEV_KEK_B64 = "dG9wLXNlY3JldC1kZXYta2VrLTMyLWJ5dGVzLW9ubHk="
 _OFFICIAL_RECEIVER_ADDRESS = "TCihW3uprzSDbvcxj3UvhYuDa1rVsCVFTe"
+GLOBAL_LIQUID_SYMBOLS: frozenset[str] = frozenset({"BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT"})
 
 
 class Settings(BaseSettings):
@@ -91,6 +92,9 @@ class Settings(BaseSettings):
     require_admin_2fa: bool = False  # Always enforced when app_env == "production"
     worker_concurrency: int = 10
     ops_readonly_token: str = ""  # Optional token for AI-Revenue-Factory summary
+    manual_tick_max_per_10s: int = 1  # Anti-CEX-IP-ban cooldown on manual Trigger BUY/SELL
+    enforce_manual_tick_cooldown_in_test: bool = False
+    max_pending_deposits_per_ip: int = 3  # Anti-slot-exhaustion DoS cap across accounts on same IP
 
     @property
     def cors_origins_list(self) -> list[str]:

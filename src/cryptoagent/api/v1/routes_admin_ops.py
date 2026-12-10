@@ -62,6 +62,8 @@ class AdminFeePolicyUpdateReq(BaseModel):
     reduce_only_threshold: Decimal = Field(ge=Decimal("0"), le=Decimal("10000"))
     max_active_bots: int = Field(ge=1, le=200)
     max_llm_calls_day: int = Field(ge=0, le=5000)
+    monthly_credits: Decimal | None = Field(default=None, ge=Decimal("0"), le=Decimal("100000"))
+    yearly_credits: Decimal | None = Field(default=None, ge=Decimal("0"), le=Decimal("1000000"))
 
 
 # ==================== 1. AI-Revenue-Factory Read-Only Summary ====================
@@ -482,12 +484,18 @@ async def admin_update_fee_policy(
         "reduce_only_threshold": str(policy.reduce_only_threshold),
         "max_active_bots": policy.max_active_bots,
         "max_llm_calls_day": policy.max_llm_calls_day,
+        "monthly_credits": str(policy.monthly_credits),
+        "yearly_credits": str(policy.yearly_credits),
     }
     policy.commission_bps = body.commission_bps
     policy.min_fee_credit = body.min_fee_credit
     policy.reduce_only_threshold = body.reduce_only_threshold
     policy.max_active_bots = body.max_active_bots
     policy.max_llm_calls_day = body.max_llm_calls_day
+    if body.monthly_credits is not None:
+        policy.monthly_credits = Decimal("0") if clean_tier == "free" else body.monthly_credits
+    if body.yearly_credits is not None:
+        policy.yearly_credits = Decimal("0") if clean_tier == "free" else body.yearly_credits
 
     await record_audit_log(
         db,
@@ -505,6 +513,8 @@ async def admin_update_fee_policy(
         "reduce_only_threshold": str(policy.reduce_only_threshold),
         "max_active_bots": policy.max_active_bots,
         "max_llm_calls_day": policy.max_llm_calls_day,
+        "monthly_credits": str(policy.monthly_credits),
+        "yearly_credits": str(policy.yearly_credits),
     }
 
 

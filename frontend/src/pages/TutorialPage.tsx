@@ -65,7 +65,7 @@ export function TutorialPage({
           </div>
           <p className="text-xs text-slate-300 leading-relaxed max-w-3xl">
             本平台是纯自动化量化工具，<b>绝不托管您的资金、绝不索要提币权限</b>。按下面教程 5
-            分钟即可完成「绑只读交易密钥 → 充燃料费 → 回测验证 → 启动 24 小时自动机器人」。
+            分钟即可完成「绑只读交易密钥 → 充燃料费 → 回测验证 → 启动自动机器人」。
           </p>
         </div>
 
@@ -146,7 +146,7 @@ export function TutorialPage({
             },
             {
               step: "STEP 4",
-              title: "先跑回测验证，再 3 步上线 24/7 机器人",
+              title: "先跑回测验证，再 3 步上线机器人",
               icon: <Rocket className="w-5 h-5 text-cyan-400" />,
               desc: "先在「回测 & AI外脑」看策略扣完滑点和手续费后在样本外 (OOS) 的真实表现；满意后去「策略市场」选策略、设好单笔最大金额上限，一键启动即可 24 小时自动盯盘。",
               actionText: "前往策略市场部署 →",

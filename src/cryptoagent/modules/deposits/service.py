@@ -116,6 +116,7 @@ async def create_deposit_order(
     user: User,
     requested_amount: Decimal,
     settings: Settings,
+    client_ip: str | None = None,
 ) -> DepositOrder:
     try:
         verify_payment_integrity(settings)
@@ -163,6 +164,29 @@ async def create_deposit_order(
             status_code=429,
         )
 
+    clean_ip = (client_ip or "").strip() or None
+    if clean_ip and clean_ip != "testclient" and settings.max_pending_deposits_per_ip > 0:
+        ip_pending_count = int(
+            (
+                await session.scalar(
+                    select(func.count())
+                    .select_from(DepositOrder)
+                    .where(
+                        DepositOrder.client_ip == clean_ip,
+                        DepositOrder.status == "pending",
+                        DepositOrder.expires_at > now,
+                    )
+                )
+            )
+            or 0
+        )
+        if ip_pending_count >= max(1, int(settings.max_pending_deposits_per_ip)):
+            raise DepositError(
+                "ip_too_many_pending_deposits",
+                f"Too many active pending deposit orders ({ip_pending_count}) from your IP. Pay or wait 15 minutes.",
+                status_code=429,
+            )
+
     for _attempt in range(3):
         active_amounts = set(
             (
@@ -209,6 +233,7 @@ async def create_deposit_order(
             requested_amount=base_amt.quantize(_QUANT),
             pay_amount=chosen,
             status="pending",
+            client_ip=clean_ip,
             expires_at=now + timedelta(minutes=settings.deposit_order_ttl_minutes),
         )
         session.add(order)

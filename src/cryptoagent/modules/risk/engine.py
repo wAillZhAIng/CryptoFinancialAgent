@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
+from cryptoagent.core.config import GLOBAL_LIQUID_SYMBOLS
+
 
 @dataclass(frozen=True)
 class RiskDecision:
@@ -41,6 +43,10 @@ class RiskFirewall:
             return RiskDecision(False, Decimal("0"), False, "bot_stopped")
         if qty <= 0 or mark_price <= 0:
             return RiskDecision(False, Decimal("0"), False, "invalid_qty_or_price")
+
+        # Hard global liquidity whitelist: blocks illiquid altcoin self-trading / wash-trading even if risk_config was tampered!
+        if symbol.upper() not in GLOBAL_LIQUID_SYMBOLS:
+            return RiskDecision(False, Decimal("0"), False, "symbol_not_whitelisted_globally")
 
         allowed_symbols = risk_config.get("allowed_symbols")
         if allowed_symbols and symbol.upper() not in {s.upper() for s in allowed_symbols}:

@@ -100,6 +100,8 @@ export function AdminConsolePage({
         reduce_only_threshold: string;
         max_active_bots: number;
         max_llm_calls_day: number;
+        monthly_credits: string;
+        yearly_credits: string;
       }
     >
   >({});
@@ -117,6 +119,12 @@ export function AdminConsolePage({
         reduce_only_threshold: String(p.reduce_only_threshold),
         max_active_bots: p.max_active_bots,
         max_llm_calls_day: p.max_llm_calls_day,
+        monthly_credits: String(
+          p.monthly_credits ?? (p.plan_tier === "pro" ? "29" : p.plan_tier === "vip" ? "99" : "0")
+        ),
+        yearly_credits: String(
+          p.yearly_credits ?? (p.plan_tier === "pro" ? "290" : p.plan_tier === "vip" ? "990" : "0")
+        ),
       };
     }
     setPolicyDrafts(next);
@@ -1213,6 +1221,36 @@ export function AdminConsolePage({
                           />
                         </label>
                       </div>
+                      {p.plan_tier !== "free" && (
+                        <div className="grid grid-cols-2 gap-2 pt-1 border-t border-[#1E273B]">
+                          <label className="block">
+                            <span className="text-amber-300/90">月卡门槛 (Credits)</span>
+                            <input
+                              value={d.monthly_credits}
+                              onChange={(e) =>
+                                setPolicyDrafts((prev) => ({
+                                  ...prev,
+                                  [p.plan_tier]: { ...d, monthly_credits: e.target.value },
+                                }))
+                              }
+                              className="mt-1 w-full rounded-lg bg-[#141B2D] border border-amber-500/35 px-2.5 py-1.5 text-amber-200 font-mono"
+                            />
+                          </label>
+                          <label className="block">
+                            <span className="text-amber-300/90">年卡门槛 (Credits)</span>
+                            <input
+                              value={d.yearly_credits}
+                              onChange={(e) =>
+                                setPolicyDrafts((prev) => ({
+                                  ...prev,
+                                  [p.plan_tier]: { ...d, yearly_credits: e.target.value },
+                                }))
+                              }
+                              className="mt-1 w-full rounded-lg bg-[#141B2D] border border-amber-500/35 px-2.5 py-1.5 text-amber-200 font-mono"
+                            />
+                          </label>
+                        </div>
+                      )}
                     </div>
                   );
                 })}

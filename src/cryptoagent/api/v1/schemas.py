@@ -159,6 +159,8 @@ class FeePolicyResponse(BaseModel):
     reduce_only_threshold: Decimal
     max_active_bots: int
     max_llm_calls_day: int
+    monthly_credits: Decimal = Decimal("0")
+    yearly_credits: Decimal = Decimal("0")
 
 
 class AdminTopupRequest(BaseModel):
@@ -294,6 +296,7 @@ class StrategyCatalogItem(BaseModel):
     default_market_type: str = "spot"
     default_risk: dict[str, Any] = Field(default_factory=dict)
     backtest_only: bool = False
+    required_tier: str = "free"
 
 
 class CancelOrdersResponse(BaseModel):

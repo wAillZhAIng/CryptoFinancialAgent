@@ -154,6 +154,12 @@ class FeePolicy(Base):
     )
     max_active_bots: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
     max_llm_calls_day: Mapped[int] = mapped_column(Integer, nullable=False, default=20)
+    monthly_credits: Mapped[Decimal] = mapped_column(
+        Numeric(20, 8), nullable=False, default=Decimal("0")
+    )
+    yearly_credits: Mapped[Decimal] = mapped_column(
+        Numeric(20, 8), nullable=False, default=Decimal("0")
+    )
 
 
 class CreditAccount(Base):
@@ -465,6 +471,7 @@ class DepositOrder(Base):
     tx_hash: Mapped[str | None] = mapped_column(String(128), unique=True, nullable=True)
     from_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
     submitted_tx_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    client_ip: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -549,6 +556,7 @@ class SubscriptionOrder(Base):
     price_credits: Mapped[Decimal] = mapped_column(Numeric(20, 8), nullable=False)
     starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    win_or_extend_used: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow
     )

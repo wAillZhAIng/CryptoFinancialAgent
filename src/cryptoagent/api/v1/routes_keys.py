@@ -15,13 +15,15 @@ from cryptoagent.api.deps import (
     get_db,
 )
 from cryptoagent.api.v1.schemas import BindKeyRequest, ExchangeAccountResponse
-from cryptoagent.models.tables import User
+from cryptoagent.models.tables import ExchangeAccount, User
+from cryptoagent.modules.billing.subscriptions import TIER_ENTITLEMENTS
 from cryptoagent.modules.exchange.service import (
     ExchangeVaultError,
     bind_exchange_account,
     list_exchange_accounts,
     revoke_exchange_account,
 )
+from sqlalchemy import select
 
 router = APIRouter(prefix="/keys", tags=["exchange-keys"])
 
@@ -38,6 +40,35 @@ async def bind_key(
     await container.rate_limiter.check(
         f"key_bind:{user.id}:{ip}", max_requests=10, window_seconds=60
     )
+    # Tier entitlement: Multi-exchange live mainnet matrix (Free=1, Pro=2, VIP=5)
+    if body.adapter_mode == "ccxt" and not body.is_testnet and user.role != "admin":
+        ent = TIER_ENTITLEMENTS.get(user.plan_tier, TIER_ENTITLEMENTS["free"])
+        max_live_ex = int(ent.get("max_live_exchanges", 1))
+        existing_live_exchanges = set(
+            (
+                await db.execute(
+                    select(ExchangeAccount.exchange).where(
+                        ExchangeAccount.user_id == user.id,
+                        ExchangeAccount.status == "active",
+                        ExchangeAccount.is_testnet.is_(False),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        clean_ex = body.exchange.strip().lower()
+        if clean_ex not in existing_live_exchanges and len(existing_live_exchanges) >= max_live_ex:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "plan_upgrade_required_for_multi_exchange",
+                    "message": (
+                        f"当前 {user.plan_tier.upper()} 套餐最多绑定 {max_live_ex} 家主网交易所，"
+                        "升级 PRO/VIP 可解锁多交易所实盘矩阵 (Binance + OKX + Bybit)。"
+                    ),
+                },
+            )
     adapter = (
         container.cex_adapter if body.adapter_mode == "ccxt" else container.paper_adapter
     )

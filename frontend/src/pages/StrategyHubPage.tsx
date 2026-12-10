@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from "react";
-import { CheckCircle2, Rocket, ShieldCheck, Sparkles } from "lucide-react";
+import React, { useEffect, useMemo, useState } from "react";
+import { CheckCircle2, Crown, Lock, Rocket, ShieldCheck, Sparkles } from "lucide-react";
 import { EquitySparkline } from "../components/EquitySparkline";
 import { useI18n } from "../i18n/translations";
 import {
@@ -15,6 +15,7 @@ export function StrategyHubPage({
   strategies,
   keys,
   creditAccount,
+  initialStrategy,
   onBotCreated,
   onGoVault,
   onToast,
@@ -23,6 +24,7 @@ export function StrategyHubPage({
   strategies: StrategyCatalogItem[];
   keys: ExchangeAccount[];
   creditAccount: CreditAccount | null;
+  initialStrategy?: string;
   onBotCreated: (botId: string) => Promise<void>;
   onGoVault: () => void;
   onToast: (msg: string, type?: "ok" | "err") => void;
@@ -31,7 +33,9 @@ export function StrategyHubPage({
   const activeKeys = useMemo(() => keys.filter((k) => k.status === "active"), [keys]);
 
   const [category, setCategory] = useState<string>("All");
-  const [selectedStrat, setSelectedStrat] = useState<string>(strategies[0]?.name || "simple_momentum");
+  const [selectedStrat, setSelectedStrat] = useState<string>(
+    initialStrategy || strategies[0]?.name || "grid_neutral"
+  );
   const [selectedKeyId, setSelectedKeyId] = useState<string>(activeKeys[0]?.id || "");
   const [botMode, setBotMode] = useState<"paper" | "testnet" | "live">("live");
   const [marketType, setMarketType] = useState<"spot" | "perp">("spot");
@@ -54,6 +58,19 @@ export function StrategyHubPage({
   const selectedKeyObj = activeKeys.find((k) => k.id === effectiveKeyId);
   const keyIsCcxt = String(selectedKeyObj?.permissions_json?.adapter || "paper") === "ccxt";
   const currentStrat = strategies.find((s) => s.name === selectedStrat) || strategies[0];
+
+  const tierRankMap: Record<string, number> = { free: 0, pro: 1, vip: 2 };
+  const userRank = user.role === "admin" ? 99 : (tierRankMap[user.plan_tier] ?? 0);
+
+  useEffect(() => {
+    if (initialStrategy && strategies.some((s) => s.name === initialStrategy)) {
+      const target = strategies.find((s) => s.name === initialStrategy);
+      if (target) {
+        pickStrategy(target);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialStrategy, strategies.length]);
 
   const filtered = strategies.filter((s) => category === "All" || s.category === category);
 
@@ -147,7 +164,7 @@ export function StrategyHubPage({
         },
       });
       await api.startBot(bot.id);
-      onToast(`24/7 Bot launched: ${bot.strategy_name} (${bot.symbol})`, "ok");
+      onToast(`Bot launched: ${bot.strategy_name} (${bot.symbol})`, "ok");
       await onBotCreated(bot.id);
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Failed to deploy bot", "err");
@@ -209,10 +226,24 @@ export function StrategyHubPage({
                     <span className="px-2 py-0.5 rounded-md text-[11px] font-medium bg-[#1a2236] text-indigo-300 border border-[#2a3654]">
                       {catLabel(item.category)}
                     </span>
-                    <span className="px-1.5 py-0.5 rounded text-[9px] font-mono bg-[#0b0e14] text-slate-400 border border-[#1f283d]">
-                      {item.benchmark_source === "live_benchmark"
-                        ? t("realBenchBadge")
-                        : t("simBenchBadge")}
+                    <span
+                      className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase border inline-flex items-center gap-1 ${
+                        item.required_tier === "vip"
+                          ? "bg-amber-500/15 text-amber-300 border-amber-500/40"
+                          : item.required_tier === "pro"
+                            ? "bg-indigo-500/15 text-indigo-300 border-indigo-500/40"
+                            : "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
+                      }`}
+                    >
+                      {item.required_tier === "vip" ? (
+                        <>
+                          <Crown className="w-3 h-3" /> VIP 期现套利独占
+                        </>
+                      ) : item.required_tier === "pro" ? (
+                        "PRO 实盘解锁"
+                      ) : (
+                        "FREE 稳健低回撤"
+                      )}
                     </span>
                   </div>
                 </div>
@@ -268,9 +299,33 @@ export function StrategyHubPage({
             <Sparkles className="w-4 h-4 text-indigo-400" />
             {t("wizardTitle")}
           </div>
-          <div className="text-xs text-indigo-300 mt-1 font-mono">
-            {stratTitle(currentStrat)}
+          <div className="text-xs text-indigo-300 mt-1 font-mono flex items-center justify-between">
+            <span>{stratTitle(currentStrat)}</span>
+            {currentStrat?.required_tier && (
+              <span className="text-[10px] uppercase px-2 py-0.5 rounded bg-indigo-500/20 text-indigo-200">
+                实盘要求: {currentStrat.required_tier}
+              </span>
+            )}
           </div>
+          {currentStrat?.required_tier &&
+            userRank < (tierRankMap[currentStrat.required_tier] ?? 0) &&
+            keyIsCcxt &&
+            botMode !== "paper" && (
+              <div className="mt-2 rounded-xl bg-amber-500/10 border border-amber-500/35 p-2.5 text-[11px] text-amber-200 flex items-start gap-2">
+                <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                <div>
+                  当前套餐 (<b>{user.plan_tier.toUpperCase()}</b>) 可在 <b>PAPER 模拟盘</b>{" "}
+                  免费体验该策略；实盘/测试网运行需升级至{" "}
+                  <button
+                    type="button"
+                    onClick={onGoVault}
+                    className="underline font-bold text-amber-300 cursor-pointer"
+                  >
+                    {currentStrat.required_tier.toUpperCase()} 套餐 →
+                  </button>
+                </div>
+              </div>
+            )}
         </div>
 
         {/* Step 1 */}
