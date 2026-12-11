@@ -48,6 +48,7 @@ async def record_audit_log(
     resource: str | None = None,
     ip_addr: str | None = None,
     metadata: dict[str, Any] | None = None,
+    created_at: datetime | None = None,
 ) -> None:
     session.add(
         AuditLog(
@@ -56,6 +57,7 @@ async def record_audit_log(
             resource=resource,
             ip_addr=ip_addr,
             metadata_json=metadata,
+            created_at=created_at or datetime.now(UTC),
         )
     )
 
@@ -85,27 +87,26 @@ async def register_user(
             raise AuthError("invalid_referral_code", "Invalid referral code", status_code=400)
         referred_by_id = referrer.id
 
-    user_count = await session.scalar(select(func.count()).select_from(User))
     admin_count = await session.scalar(
         select(func.count()).select_from(User).where(User.role == "admin")
     )
-    # Sole-stationmaster model: never allow more than 1 admin account via registration
-    is_bootstrap_admin = (admin_count or 0) == 0 and (
-        (
-            bool(settings.admin_bootstrap_email)
-            and normalized_email == settings.admin_bootstrap_email.strip().lower()
+    if settings.app_env.strip().lower() == "production" and (admin_count or 0) == 0:
+        raise AuthError(
+            "admin_not_initialized",
+            "Stationmaster account must be initialized via offline CLI before public registration opens",
+            status_code=503,
         )
-        or (settings.app_env != "production" and user_count == 0)
-    )
 
     own_code = await generate_unique_referral_code(session)
+    # Public registration NEVER grants admin privileges; sole stationmaster is CLI-only (seed_admin.py).
+    # Unverified emails remain email_verified=False rather than falsely claiming verification.
     user = User(
         email=normalized_email,
         password_hash=hash_password(password),
-        role="admin" if is_bootstrap_admin else "user",
+        role="user",
         plan_tier="free",
         status="active",
-        email_verified=True,
+        email_verified=False,
         referral_code=own_code,
         referred_by_user_id=referred_by_id,
         accepted_terms_at=datetime.now(UTC) if accepted_terms else None,
@@ -139,8 +140,16 @@ async def _issue_token_pair(
     settings: Settings,
     ip_addr: str | None,
     device_info: str | None,
+    mfa_verified: bool = False,
+    issued_at: datetime | None = None,
 ) -> TokenPair:
-    access = create_access_token(user_id=str(user.id), role=user.role, settings=settings)
+    access = create_access_token(
+        user_id=str(user.id),
+        role=user.role,
+        settings=settings,
+        mfa_verified=mfa_verified,
+        issued_at=issued_at,
+    )
     raw_refresh = generate_refresh_token()
     expires_at = datetime.now(UTC) + timedelta(days=settings.refresh_token_days)
     session.add(
@@ -212,6 +221,7 @@ async def login_user(
         settings=settings,
         ip_addr=ip_addr,
         device_info=device_info,
+        mfa_verified=bool(user.is_2fa_enabled),
     )
     await record_audit_log(
         session,
@@ -255,6 +265,7 @@ async def rotate_refresh_token(
         settings=settings,
         ip_addr=ip_addr,
         device_info=device_info,
+        mfa_verified=bool(user.is_2fa_enabled),
     )
     await session.commit()
     return tokens
@@ -293,8 +304,10 @@ async def enable_2fa(
     user: User,
     code: str,
     vault: EnvelopeVault,
+    settings: Settings,
     ip_addr: str | None = None,
-) -> None:
+    device_info: str | None = None,
+) -> TokenPair:
     if not user.totp_secret_enc:
         raise AuthError("2fa_not_setup", "Run 2FA setup first", status_code=400)
     secret = vault.decrypt_text(user.totp_secret_enc)
@@ -302,7 +315,7 @@ async def enable_2fa(
         raise AuthError("invalid_2fa_code", "Invalid 2FA verification code", status_code=400)
     now = datetime.now(UTC)
     user.is_2fa_enabled = True
-    # Revoke pre-2FA refresh tokens so older unauthenticated-2FA sessions cannot persist
+    # Revoke pre-2FA refresh tokens AND invalidate all pre-2FA access tokens via enable_2fa audit barrier
     await session.execute(
         update(RefreshToken)
         .where(RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None))
@@ -314,5 +327,16 @@ async def enable_2fa(
         action="enable_2fa",
         resource=f"user:{user.id}",
         ip_addr=ip_addr,
+        created_at=now,
+    )
+    tokens = await _issue_token_pair(
+        session,
+        user=user,
+        settings=settings,
+        ip_addr=ip_addr,
+        device_info=device_info,
+        mfa_verified=True,
+        issued_at=now + timedelta(milliseconds=10),
     )
     await session.commit()
+    return tokens

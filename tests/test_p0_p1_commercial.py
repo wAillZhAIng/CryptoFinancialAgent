@@ -54,7 +54,11 @@ def _hdr(token: str) -> dict[str, str]:
 async def test_trc20_auto_deposit_fake_contract_block_and_unmatched_claim(
     p0_client: AsyncClient,
 ) -> None:
-    admin = await _reg_login(p0_client, "boss_trc20@example.com")
+    from tests._admin_helpers import app_from_client, seed_and_login_admin
+
+    admin = await seed_and_login_admin(
+        app_from_client(p0_client), p0_client, email="boss_trc20@example.com"
+    )
     user = await _reg_login(
         p0_client, "payer_trc20@example.com", ref=admin["user"]["referral_code"]
     )
@@ -132,7 +136,11 @@ async def test_trc20_auto_deposit_fake_contract_block_and_unmatched_claim(
 
 
 async def test_password_reset_subscription_pnl_and_admin_ops(p0_client: AsyncClient) -> None:
-    admin = await _reg_login(p0_client, "ops_admin@example.com")
+    from tests._admin_helpers import app_from_client, seed_and_login_admin
+
+    admin = await seed_and_login_admin(
+        app_from_client(p0_client), p0_client, email="ops_admin@example.com"
+    )
     user = await _reg_login(p0_client, "ops_member@example.com")
     h_admin = _hdr(admin["access_token"])
     h_user = _hdr(user["access_token"])

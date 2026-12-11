@@ -33,14 +33,17 @@ def create_access_token(
     user_id: str,
     role: str,
     settings: Settings,
+    mfa_verified: bool = False,
+    issued_at: datetime | None = None,
     expires_delta: timedelta | None = None,
 ) -> str:
-    now = datetime.now(UTC)
+    now = issued_at or datetime.now(UTC)
     exp = now + (expires_delta or timedelta(minutes=settings.access_token_minutes))
     payload: dict[str, Any] = {
         "sub": user_id,
         "role": role,
         "typ": "access",
+        "mfa": bool(mfa_verified),
         "iat": int(now.timestamp()),
         "iat_us": int(now.timestamp() * 1_000_000),
         "exp": int(exp.timestamp()),

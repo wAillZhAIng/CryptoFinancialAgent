@@ -49,7 +49,11 @@ def _auth_header(token: str) -> dict[str, str]:
 
 
 async def test_auth_2fa_refresh_and_logout(client: AsyncClient) -> None:
-    admin_auth = await _register_and_login(client, "admin@example.com")
+    from tests._admin_helpers import app_from_client, seed_and_login_admin
+
+    admin_auth = await seed_and_login_admin(
+        app_from_client(client), client, email="admin@example.com"
+    )
     assert admin_auth["user"]["role"] == "admin"
 
     user_auth = await _register_and_login(client, "trader@example.com")
@@ -70,6 +74,15 @@ async def test_auth_2fa_refresh_and_logout(client: AsyncClient) -> None:
     )
     assert enable.status_code == 200
     assert enable.json()["is_2fa_enabled"] is True
+    assert enable.json()["access_token"]
+    # Pre-2FA access token MUST be immediately revoked (C-02)
+    stale_me = await client.get("/api/v1/auth/me", headers=_auth_header(user_auth["access_token"]))
+    assert stale_me.status_code == 401
+    # Newly issued MFA-verified token works immediately
+    fresh_me = await client.get(
+        "/api/v1/auth/me", headers=_auth_header(enable.json()["access_token"])
+    )
+    assert fresh_me.status_code == 200
 
     # Login without 2FA must fail
     fail_login = await client.post(
@@ -173,7 +186,9 @@ async def test_vault_security_withdraw_rejection_and_uid_uniqueness(client: Asyn
 
 
 async def test_multi_tenant_isolation_and_hybrid_billing_trading_loop(client: AsyncClient) -> None:
-    admin = await _register_and_login(client, "boss@example.com")
+    from tests._admin_helpers import app_from_client, seed_and_login_admin
+
+    admin = await seed_and_login_admin(app_from_client(client), client, email="boss@example.com")
     trader = await _register_and_login(client, "alice@example.com")
 
     # Non-admin cannot top up credits
@@ -361,7 +376,11 @@ async def test_candles_strategies_kill_all_and_spa_root(client: AsyncClient) -> 
 async def test_referral_5pct_every_topup_and_100_credit_min_transfer(
     client: AsyncClient,
 ) -> None:
-    admin = await _register_and_login(client, "inviter@example.com")
+    from tests._admin_helpers import app_from_client, seed_and_login_admin
+
+    admin = await seed_and_login_admin(
+        app_from_client(client), client, email="inviter@example.com"
+    )
     ref_code = admin["user"]["referral_code"]
     assert ref_code.startswith("CA-")
 

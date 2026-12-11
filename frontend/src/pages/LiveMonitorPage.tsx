@@ -262,20 +262,24 @@ export function LiveMonitorPage({
               <Brain className={`w-3.5 h-3.5 ${thinkingBusy ? "animate-pulse" : ""}`} />
               {thinkingBusy ? "AI 思考中..." : "⚡ 让 AI 立即推演盘面"}
             </button>
-            <button
-              disabled={busy}
-              onClick={() => trigger("buy")}
-              className="px-3 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-300 text-xs font-semibold cursor-pointer"
-            >
-              {t("triggerBuy")}
-            </button>
-            <button
-              disabled={busy}
-              onClick={() => trigger("sell")}
-              className="px-3 py-1.5 rounded-lg bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/40 text-rose-300 text-xs font-semibold cursor-pointer"
-            >
-              {t("triggerSell")}
-            </button>
+            {bot.mode === "paper" && (
+              <>
+                <button
+                  disabled={busy}
+                  onClick={() => trigger("buy")}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-300 text-xs font-semibold cursor-pointer"
+                >
+                  {t("triggerBuy")}
+                </button>
+                <button
+                  disabled={busy}
+                  onClick={() => trigger("sell")}
+                  className="px-3 py-1.5 rounded-lg bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/40 text-rose-300 text-xs font-semibold cursor-pointer"
+                >
+                  {t("triggerSell")}
+                </button>
+              </>
+            )}
             <button
               disabled={busy}
               onClick={handleReconcile}

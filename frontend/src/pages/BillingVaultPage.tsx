@@ -165,14 +165,10 @@ export function BillingVaultPage({
   async function handlePollDeposits() {
     setPollingDeposit(true);
     try {
-      const res = await api.pollDeposits();
-      onToast(
-        `查账完成 (${res.network}): 扫描 ${res.fetched_txs} 笔，自动入账 ${res.matched_orders} 笔`,
-        "ok"
-      );
       await onRefresh();
+      onToast("已刷新您的充值订单状态（系统后台自动定时扫链入账）", "ok");
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "Poll failed", "err");
+      onToast(err instanceof Error ? err.message : "Refresh failed", "err");
     } finally {
       setPollingDeposit(false);
     }

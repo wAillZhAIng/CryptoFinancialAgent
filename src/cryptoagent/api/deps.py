@@ -25,7 +25,7 @@ from cryptoagent.modules.execution.engine import ExecutionEngine
 from cryptoagent.modules.market_data.hub import MarketDataHub
 
 _bearer = HTTPBearer(auto_error=False)
-_TOKEN_REVOCATION_ACTIONS = ("password_reset", "revoke_all_sessions")
+_TOKEN_REVOCATION_ACTIONS = ("password_reset", "revoke_all_sessions", "enable_2fa")
 
 
 @dataclass
@@ -86,6 +86,7 @@ def get_client_ip(request: Request) -> str | None:
 
 
 async def get_current_user(
+    request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
     db: AsyncSession = Depends(get_db),
     container: AppContainer = Depends(get_container),
@@ -111,7 +112,7 @@ async def get_current_user(
             detail={"code": "user_inactive", "message": "User not found or inactive"},
         )
 
-    # Real-time access-token revocation check against password_reset / revoke_all_sessions
+    # Real-time access-token revocation check against password_reset / revoke_all_sessions / enable_2fa
     latest_revoked_at = await db.scalar(
         select(func.max(AuditLog.created_at)).where(
             AuditLog.user_id == user.id,
@@ -130,7 +131,7 @@ async def get_current_user(
             tok_us = int(raw_iat_us)
         else:
             tok_us = int(payload.get("iat", 0)) * 1_000_000
-        if tok_us < rev_us:
+        if tok_us <= rev_us:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail={
@@ -139,10 +140,12 @@ async def get_current_user(
                 },
             )
 
+    request.state.mfa_verified = bool(payload.get("mfa", False))
     return user
 
 
 async def require_admin(
+    request: Request,
     user: User = Depends(get_current_user),
     container: AppContainer = Depends(get_container),
 ) -> User:
@@ -151,14 +154,25 @@ async def require_admin(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={"code": "admin_required", "message": "Administrator privileges required"},
         )
-    if container.settings.is_admin_2fa_enforced and not user.is_2fa_enabled:
-        raise HTTPException(
-            status_code=status.HTTP_428_PRECONDITION_REQUIRED,
-            detail={
-                "code": "admin_2fa_required",
-                "message": (
-                    "Administrator accounts must enable 2FA (TOTP) before accessing ops APIs"
-                ),
-            },
-        )
+    if container.settings.is_admin_2fa_enforced:
+        if not user.is_2fa_enabled:
+            raise HTTPException(
+                status_code=status.HTTP_428_PRECONDITION_REQUIRED,
+                detail={
+                    "code": "admin_2fa_required",
+                    "message": (
+                        "Administrator accounts must enable 2FA (TOTP) before accessing ops APIs"
+                    ),
+                },
+            )
+        if not bool(getattr(request.state, "mfa_verified", False)):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={
+                    "code": "admin_mfa_session_required",
+                    "message": (
+                        "Current session has not completed 2FA verification; please re-authenticate with TOTP"
+                    ),
+                },
+            )
     return user

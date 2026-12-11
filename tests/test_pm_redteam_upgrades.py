@@ -167,7 +167,11 @@ async def test_redteam_symbol_whitelist_grid_floor_ip_deposit_cap_and_tick_coold
 
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            admin_token = await _register_login(client, "boss@redteam.io")
+            from tests._admin_helpers import seed_and_login_admin
+
+            admin_token = (
+                await seed_and_login_admin(app, client, email="boss@redteam.io")
+            )["access_token"]
             h_admin = {"Authorization": f"Bearer {admin_token}"}
             await client.post(
                 "/api/v1/billing/admin/topup",
@@ -307,7 +311,11 @@ async def test_live_perp_stop_market_position_drift_guard_and_reduce_only(tmp_pa
 
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            token = await _register_login(client, "quant@safeguard.io")
+            from tests._admin_helpers import exec_bot_tick_direct, seed_and_login_admin
+
+            token = (
+                await seed_and_login_admin(app, client, email="quant@safeguard.io")
+            )["access_token"]
             h = {"Authorization": f"Bearer {token}"}
             await client.post(
                 "/api/v1/billing/admin/topup",
@@ -349,13 +357,11 @@ async def test_live_perp_stop_market_position_drift_guard_and_reduce_only(tmp_pa
             ).json()
             await client.post(f"/api/v1/bots/{bot['id']}/start", headers=h)
 
-            # 1. Entry BUY -> places market BUY + native STOP_MARKET (reduceOnly=True)
-            open_tick = await client.post(
-                f"/api/v1/bots/{bot['id']}/trigger-tick",
-                headers=h,
-                json={"force_side": "buy", "force_qty": "0.02"},
+            # 1. Entry BUY via engine directly (HTTP force_side is paper-only per C-04)
+            open_tick = await exec_bot_tick_direct(
+                app, bot["id"], force_side="buy", force_qty="0.02"
             )
-            assert open_tick.status_code == 200 and open_tick.json()["executed"] is True
+            assert open_tick.executed is True
             assert len(state["orders"]) == 2
             mkt_entry, sl_order = state["orders"][0], state["orders"][1]
             assert mkt_entry["order_type"] == "market" and mkt_entry["side"] == "buy"
@@ -366,25 +372,20 @@ async def test_live_perp_stop_market_position_drift_guard_and_reduce_only(tmp_pa
             # Bot trying to close MUST detect zero exchange position and NEVER send a naked reverse short!
             state["exchange_perp_contracts"] = 0.0
             before_count = len(state["orders"])
-            drift_close = await client.post(
-                f"/api/v1/bots/{bot['id']}/trigger-tick",
-                headers=h,
-                json={"force_side": "sell", "force_qty": "0.02"},
+            drift_close = await exec_bot_tick_direct(
+                app, bot["id"], force_side="sell", force_qty="0.02"
             )
-            assert drift_close.status_code == 200
-            assert drift_close.json()["executed"] is False
-            assert drift_close.json()["reason"] == "exchange_position_already_flat_synced"
+            assert drift_close.executed is False
+            assert drift_close.reason == "exchange_position_already_flat_synced"
             assert len(state["orders"]) == before_count  # Zero orders sent to exchange!
 
             # 3. Now exchange actually holds 0.02 long contracts -> close order MUST carry reduceOnly=True
             state["exchange_perp_contracts"] = 0.02
             state["exchange_perp_side"] = "long"
-            real_close = await client.post(
-                f"/api/v1/bots/{bot['id']}/trigger-tick",
-                headers=h,
-                json={"force_side": "sell", "force_qty": "0.02"},
+            real_close = await exec_bot_tick_direct(
+                app, bot["id"], force_side="sell", force_qty="0.02"
             )
-            assert real_close.status_code == 200 and real_close.json()["executed"] is True
+            assert real_close.executed is True
             close_ord = state["orders"][-1]
             assert close_ord["order_type"] == "market" and close_ord["side"] == "sell"
             assert close_ord["params"]["reduceOnly"] is True
@@ -412,8 +413,12 @@ async def test_4d_tier_gating_admin_pricing_vip_funding_carry_and_anti_churn_eng
 
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            # First user is stationmaster admin
-            admin_token = await _register_login(client, "owner@nblol.io")
+            from tests._admin_helpers import exec_bot_tick_direct, seed_and_login_admin
+
+            # Sole stationmaster admin seeded offline (CLI-equivalent per C-01)
+            admin_token = (
+                await seed_and_login_admin(app, client, email="owner@nblol.io")
+            )["access_token"]
             h_admin = {"Authorization": f"Bearer {admin_token}"}
 
             # Second user is a regular FREE customer
@@ -659,19 +664,15 @@ async def test_4d_tier_gating_admin_pricing_vip_funding_carry_and_anti_churn_eng
             live_mom_id = live_mom_ok.json()["id"]
             await client.post(f"/api/v1/bots/{live_mom_id}/start", headers=h_user)
             state["fill_price"] = 95000.0
-            t_buy = await client.post(
-                f"/api/v1/bots/{live_mom_id}/trigger-tick",
-                headers=h_user,
-                json={"force_side": "buy", "force_qty": "0.02"},
+            t_buy = await exec_bot_tick_direct(
+                app, live_mom_id, force_side="buy", force_qty="0.02"
             )
-            assert t_buy.status_code == 200 and t_buy.json()["executed"] is True
+            assert t_buy.executed is True
             state["fill_price"] = 93000.0
-            t_sell = await client.post(
-                f"/api/v1/bots/{live_mom_id}/trigger-tick",
-                headers=h_user,
-                json={"force_side": "sell", "force_qty": "0.02"},
+            t_sell = await exec_bot_tick_direct(
+                app, live_mom_id, force_side="sell", force_qty="0.02"
             )
-            assert t_sell.status_code == 200 and t_sell.json()["executed"] is True
+            assert t_sell.executed is True
 
             win_ext = await client.post("/api/v1/billing/claim-win-or-extend", headers=h_user)
             assert win_ext.status_code == 200, win_ext.text
@@ -706,12 +707,10 @@ async def test_4d_tier_gating_admin_pricing_vip_funding_carry_and_anti_churn_eng
             await client.post(f"/api/v1/bots/{carry_bot_id}/start", headers=h_user)
 
             state["orders"] = []
-            carry_tick = await client.post(
-                f"/api/v1/bots/{carry_bot_id}/trigger-tick",
-                headers=h_user,
-                json={"force_side": "buy", "force_qty": "0.02"},
+            carry_tick = await exec_bot_tick_direct(
+                app, carry_bot_id, force_side="buy", force_qty="0.02"
             )
-            assert carry_tick.status_code == 200 and carry_tick.json()["executed"] is True
+            assert carry_tick.executed is True
             # Dual-leg Delta-Neutral execution: Spot BUY + Perp SELL hedge leg!
             assert len(state["orders"]) == 2
             spot_leg, perp_leg = state["orders"][0], state["orders"][1]

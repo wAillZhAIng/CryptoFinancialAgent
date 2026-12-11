@@ -107,7 +107,11 @@ async def test_encrypted_cloud_ai_config_pre_trade_vet_strategist_and_thought_st
 
         async with app.router.lifespan_context(app):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-                admin_tok = await _register_login(client, "admin@nblol.cc")
+                from tests._admin_helpers import seed_and_login_admin
+
+                admin_tok = (
+                    await seed_and_login_admin(app, client, email="admin@nblol.cc")
+                )["access_token"]
                 h_admin = {"Authorization": f"Bearer {admin_tok}"}
 
                 user_tok = await _register_login(client, "trader@crypto.io")

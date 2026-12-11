@@ -769,11 +769,21 @@ export const api = {
   revokeAllSessions: () =>
     apiRequest<{ revoked_count: number }>("/auth/sessions/revoke-all", { method: "POST" }),
   setup2FA: () => apiRequest<{ secret: string; otpauth_uri: string }>("/auth/2fa/setup", { method: "POST" }),
-  enable2FA: (code: string) =>
-    apiRequest<{ is_2fa_enabled: boolean }>("/auth/2fa/enable", {
+  enable2FA: async (code: string) => {
+    const res = await apiRequest<{
+      is_2fa_enabled: boolean;
+      access_token?: string;
+      refresh_token?: string;
+      token_type?: string;
+    }>("/auth/2fa/enable", {
       method: "POST",
       body: JSON.stringify({ code }),
-    }),
+    });
+    if (res.access_token && res.refresh_token) {
+      saveTokens(res.access_token, res.refresh_token);
+    }
+    return res;
+  },
 
   // Market & Strategies
   tickers: () => apiRequest<Ticker[]>("/market/tickers"),

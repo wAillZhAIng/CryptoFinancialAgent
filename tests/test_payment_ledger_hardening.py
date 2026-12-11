@@ -198,7 +198,11 @@ async def test_atomic_settlement_unmatched_attribution_reconcile_and_support_api
 
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            admin_tok = await _register_login(client, "admin@pay.io")
+            from tests._admin_helpers import seed_and_login_admin
+
+            admin_tok = (
+                await seed_and_login_admin(app, client, email="admin@pay.io")
+            )["access_token"]
             user_tok = await _register_login(client, "trader@pay.io")
             ah = {"Authorization": f"Bearer {admin_tok}"}
             uh = {"Authorization": f"Bearer {user_tok}"}

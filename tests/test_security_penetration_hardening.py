@@ -195,18 +195,13 @@ async def test_full_web_penetration_hardening_suite(
                 assert "LOCAL_KEK_B64" not in trav.text
                 assert "[project]" not in trav.text
 
-            # 4. Register admin & user
-            r_adm = await client.post(
-                "/api/v1/auth/register",
-                json={"email": "boss@sec.io", "password": "BossPassword123!"},
+            # 4. Seed sole admin offline (CLI-equivalent per C-01) & log in
+            from tests._admin_helpers import seed_and_login_admin
+
+            adm_login_data = await seed_and_login_admin(
+                app, client, email="boss@sec.io", password="BossPassword123!"
             )
-            assert r_adm.status_code == 201
-            adm_login = await client.post(
-                "/api/v1/auth/login",
-                json={"email": "boss@sec.io", "password": "BossPassword123!"},
-            )
-            assert adm_login.status_code == 200
-            adm_tok = adm_login.json()["access_token"]
+            adm_tok = adm_login_data["access_token"]
             ah = {"Authorization": f"Bearer {adm_tok}"}
 
             # 5. Mandatory Admin 2FA Gate blocks /admin/* with 428 until TOTP bound
@@ -224,7 +219,14 @@ async def test_full_web_penetration_hardening_suite(
             )
             assert en_2fa.status_code == 200
 
-            # Admin can now access /admin/overview
+            # C-02: Pre-2FA access token MUST be immediately revoked and rejected (401)!
+            stale_adm = await client.get("/api/v1/admin/overview", headers=ah)
+            assert stale_adm.status_code == 401
+            assert stale_adm.json()["detail"]["code"] == "token_revoked"
+
+            # Fresh MFA-verified token returned by /auth/2fa/enable succeeds on /admin/overview
+            mfa_tok = en_2fa.json()["access_token"]
+            ah = {"Authorization": f"Bearer {mfa_tok}"}
             ok_adm = await client.get("/api/v1/admin/overview", headers=ah)
             assert ok_adm.status_code == 200
 
@@ -306,16 +308,13 @@ async def test_mainnet_sandbox_gate_blocks_real_orders_until_unlocked(tmp_path: 
     app = create_app(settings)
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            await client.post(
-                "/api/v1/auth/register",
-                json={"email": "admin@lock.io", "password": "AdminPassword123!"},
-            )
+            from tests._admin_helpers import seed_and_login_admin
+
             tok = (
-                await client.post(
-                    "/api/v1/auth/login",
-                    json={"email": "admin@lock.io", "password": "AdminPassword123!"},
+                await seed_and_login_admin(
+                    app, client, email="admin@lock.io", password="AdminPassword123!"
                 )
-            ).json()["access_token"]
+            )["access_token"]
             hdr = {"Authorization": f"Bearer {tok}"}
 
             # Order creation on mainnet blocked by sandbox lock
@@ -369,7 +368,9 @@ async def test_flexible_any_email_registration_no_verification(
                 assert r.status_code == 201, r.text
                 body = r.json()
                 assert body["email"] == em
-                assert body["email_verified"] is True
+                # C-01: Never falsely mark unverified registrations as email_verified=True
+                assert body["email_verified"] is False
+                assert body["role"] == "user"
                 created_ids[em] = body["id"]
 
             # 2. Malformed strings still cleanly rejected
@@ -447,16 +448,16 @@ async def test_sole_stationmaster_member_ban_revokes_jwt_and_stops_running_bots(
     app = create_app(settings)
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            # 1. First user becomes the sole stationmaster
-            r1 = await client.post(
-                "/api/v1/auth/register",
-                json={"email": "stationmaster@box.io", "password": "OwnerPassword123!"},
-            )
-            assert r1.status_code == 201
-            assert r1.json()["role"] == "admin"
-            owner_id = r1.json()["id"]
+            # 1. Sole stationmaster must be created offline (CLI-equivalent per C-01), NEVER via /register
+            from tests._admin_helpers import seed_and_login_admin
 
-            # Even matching admin_bootstrap_email cannot create a second admin once 1 exists!
+            owner_login_data = await seed_and_login_admin(
+                app, client, email="stationmaster@box.io", password="OwnerPassword123!"
+            )
+            assert owner_login_data["user"]["role"] == "admin"
+            owner_id = owner_login_data["user"]["id"]
+
+            # Even matching admin_bootstrap_email cannot create an admin via public registration!
             r2 = await client.post(
                 "/api/v1/auth/register",
                 json={"email": "second-admin-attempt@box.io", "password": "MemberPassword123!"},
@@ -465,12 +466,7 @@ async def test_sole_stationmaster_member_ban_revokes_jwt_and_stops_running_bots(
             assert r2.json()["role"] == "user"
             abuser_id = r2.json()["id"]
 
-            owner_tok = (
-                await client.post(
-                    "/api/v1/auth/login",
-                    json={"email": "stationmaster@box.io", "password": "OwnerPassword123!"},
-                )
-            ).json()["access_token"]
+            owner_tok = owner_login_data["access_token"]
             owner_hdr = {"Authorization": f"Bearer {owner_tok}"}
 
             abuser_login = (

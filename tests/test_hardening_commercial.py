@@ -118,7 +118,11 @@ async def test_kill_all_precision_delta_agg_and_mode_isolation(tmp_path: Path) -
 
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            token = await _register_login(client, "admin@hardening.io")
+            from tests._admin_helpers import exec_bot_tick_direct, seed_and_login_admin
+
+            token = (
+                await seed_and_login_admin(app, client, email="admin@hardening.io")
+            )["access_token"]
             h = {"Authorization": f"Bearer {token}"}
 
             # Top up admin with 200 Credits
@@ -192,23 +196,19 @@ async def test_kill_all_precision_delta_agg_and_mode_isolation(tmp_path: Path) -
             await client.post(f"/api/v1/bots/{paper_bot['id']}/start", headers=h)
 
             # BUG #4a: Undersized order below minNotional ($10) is rejected cleanly & hold released
-            tiny = await client.post(
-                f"/api/v1/bots/{cex_bot['id']}/trigger-tick",
-                headers=h,
-                json={"force_side": "buy", "force_qty": "0.00001"},
+            # (HTTP force_side on testnet is blocked by C-04; invoke engine directly for CEX precision test)
+            tiny = await exec_bot_tick_direct(
+                app, cex_bot["id"], force_side="buy", force_qty="0.00001"
             )
-            assert tiny.status_code == 200
-            assert tiny.json()["executed"] is False
-            assert "order_below_min_notional" in tiny.json()["reason"]
+            assert tiny.executed is False
+            assert "order_below_min_notional" in tiny.reason
 
             # BUG #4b + #2: 0.0509 BTC -> rounded to 0.050, leverage 3x set;
             # initial synthetic :agg: fill = 0.02 -> reconcile advances to 0.05 (delta = 0.03)
-            t1 = await client.post(
-                f"/api/v1/bots/{cex_bot['id']}/trigger-tick",
-                headers=h,
-                json={"force_side": "buy", "force_qty": "0.0509"},
+            t1 = await exec_bot_tick_direct(
+                app, cex_bot["id"], force_side="buy", force_qty="0.0509"
             )
-            assert t1.status_code == 200 and t1.json()["executed"] is True
+            assert t1.executed is True
             assert state["created_orders"][-1]["amount"] == 0.05
             assert ("BTC/USDT", 3) in state["leverage_calls"]
 
@@ -268,7 +268,11 @@ async def test_trc20_timestamp_guard_paper_persistence_tpsl_grid_dca_sessions_ti
 
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            admin_tok = await _register_login(client, "ops@hardening.io")
+            from tests._admin_helpers import seed_and_login_admin
+
+            admin_tok = (
+                await seed_and_login_admin(app, client, email="ops@hardening.io")
+            )["access_token"]
             user_tok = await _register_login(client, "trader@hardening.io")
             ah = {"Authorization": f"Bearer {admin_tok}"}
             uh = {"Authorization": f"Bearer {user_tok}"}

@@ -42,6 +42,12 @@ async def seed_admin(email: str, password: str) -> None:
             await create_all_tables(engine)
         async with session_factory() as db:
             await seed_default_fee_policies(db)
+            existing_admin = await db.scalar(select(User).where(User.role == "admin"))
+            if existing_admin is not None and existing_admin.email != clean_email:
+                raise RuntimeError(
+                    f"Sole stationmaster admin already exists ({existing_admin.email}). "
+                    "Refusing to create a second admin account."
+                )
             user = await db.scalar(select(User).where(User.email == clean_email))
             if user is None:
                 ref_code = await generate_unique_referral_code(db)

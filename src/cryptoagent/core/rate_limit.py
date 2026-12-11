@@ -12,6 +12,13 @@ from fastapi import HTTPException, status
 
 logger = logging.getLogger(__name__)
 _MAX_LOCAL_KEYS = 5000
+_LUA_RELEASE_LOCK = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('del', KEYS[1])
+else
+    return 0
+end
+"""
 
 
 class RateLimiter:
@@ -121,6 +128,40 @@ class RateLimiter:
         except Exception:
             self._redis_disabled_until = time.monotonic() + 30.0
             return not fail_closed
+
+    async def acquire_distributed_lock(
+        self,
+        lock_name: str,
+        token: str,
+        ttl_seconds: int = 45,
+        *,
+        fail_closed: bool = False,
+    ) -> tuple[bool, bool]:
+        """Non-reentrant cross-process lock via Redis SET NX EX.
+
+        Returns (acquired, used_redis). When Redis is unavailable, returns (not fail_closed, False).
+        """
+        client = await self._get_redis()
+        if client is None:
+            return (not fail_closed), False
+        try:
+            rkey = f"ca:lock:{lock_name}"
+            acquired = bool(await client.set(rkey, token, nx=True, ex=ttl_seconds))
+            return acquired, True
+        except Exception:
+            self._redis_disabled_until = time.monotonic() + 30.0
+            return (not fail_closed), False
+
+    async def release_distributed_lock(self, lock_name: str, token: str) -> None:
+        """Atomically release a Redis lock only if still owned by `token`."""
+        client = await self._get_redis()
+        if client is None:
+            return
+        try:
+            rkey = f"ca:lock:{lock_name}"
+            await client.eval(_LUA_RELEASE_LOCK, 1, rkey, token)
+        except Exception:
+            self._redis_disabled_until = time.monotonic() + 30.0
 
     async def close(self) -> None:
         if self._redis is not None:

@@ -253,13 +253,14 @@ async def appeal_deposit_order_route(
 @router.post("/deposits/poll")
 async def trigger_deposit_poll(
     request: Request,
-    user: User = Depends(get_current_user),
+    admin: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, Any]:
-    ip = get_client_ip(request) or str(user.id)
+    """Admin-only manual global TRC-20 deposit sweep (regular users rely on background worker)."""
+    ip = get_client_ip(request) or str(admin.id)
     await container.rate_limiter.check(
-        f"dep_poll:{user.id}:{ip}", max_requests=6, window_seconds=60
+        f"dep_poll:{admin.id}:{ip}", max_requests=6, window_seconds=60
     )
     try:
         transfers = await fetch_trongrid_usdt_transfers(container.settings, session=db)

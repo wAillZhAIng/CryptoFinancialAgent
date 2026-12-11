@@ -10,6 +10,7 @@ from httpx import ASGITransport, AsyncClient
 
 from cryptoagent.core.config import Settings
 from cryptoagent.main import create_app
+from tests._admin_helpers import app_from_client, seed_and_login_admin
 
 
 @pytest.fixture
@@ -52,7 +53,9 @@ def _hdr(token: str) -> dict[str, str]:
 
 @pytest.mark.asyncio
 async def test_stationmaster_ops_and_factory_summary(ops_client: AsyncClient) -> None:
-    admin_auth = await _reg_login(ops_client, "boss@cryptoagent.io")
+    admin_auth = await seed_and_login_admin(
+        app_from_client(ops_client), ops_client, email="boss@cryptoagent.io"
+    )
     user_auth = await _reg_login(ops_client, "trader@cryptoagent.io")
     admin_h = _hdr(admin_auth["access_token"])
     user_h = _hdr(user_auth["access_token"])

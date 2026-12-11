@@ -289,8 +289,11 @@ async def test_ccxt_verify_binance_okx_bybit_and_withdraw_rejection(m2_env) -> N
 
 
 async def test_testnet_partial_fill_reconciliation_and_failure_rollback(m2_env) -> None:
+    from tests._admin_helpers import app_from_client, exec_bot_tick_direct, seed_and_login_admin
+
     client, state = m2_env
-    admin = await _register_login(client, "m2_trader@example.com")
+    app = app_from_client(client)
+    admin = await seed_and_login_admin(app, client, email="m2_trader@example.com")
     h = _hdr(admin["access_token"])
 
     await client.post(
@@ -366,14 +369,9 @@ async def test_testnet_partial_fill_reconciliation_and_failure_rollback(m2_env) 
     bot_id = bot_res.json()["id"]
     await client.post(f"/api/v1/bots/{bot_id}/start", headers=h)
 
-    # Trigger BUY -> returns partial fill (0.02 BTC = $1900 -> 1.90 captured; rest stays FROZEN)
-    tick = await client.post(
-        f"/api/v1/bots/{bot_id}/trigger-tick",
-        json={"force_side": "buy"},
-        headers=h,
-    )
-    assert tick.status_code == 200
-    assert tick.json()["executed"] is True
+    # Trigger BUY directly via engine (HTTP force_side is paper-only per C-04) -> partial fill 0.02 BTC
+    tick = await exec_bot_tick_direct(app, bot_id, force_side="buy")
+    assert tick.executed is True
     assert state["created_orders"][0]["params"]["newClientOrderId"].startswith("x-CA_BN01-")
 
     acct_mid = await client.get("/api/v1/billing/account", headers=h)
@@ -394,13 +392,8 @@ async def test_testnet_partial_fill_reconciliation_and_failure_rollback(m2_env) 
 
     # Upstream CEX order failure releases 100% of fee hold cleanly
     state["fail_create_order"] = True
-    failed_tick = await client.post(
-        f"/api/v1/bots/{bot_id}/trigger-tick",
-        json={"force_side": "buy"},
-        headers=h,
-    )
-    assert failed_tick.status_code == 200
-    assert failed_tick.json()["executed"] is False
+    failed_tick = await exec_bot_tick_direct(app, bot_id, force_side="buy")
+    assert failed_tick.executed is False
     acct_after_fail = await client.get("/api/v1/billing/account", headers=h)
     assert Decimal(acct_after_fail.json()["frozen_balance"]) == Decimal("0")
     assert Decimal(acct_after_fail.json()["available_balance"]) == Decimal("45.25000000")

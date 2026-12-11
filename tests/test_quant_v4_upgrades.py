@@ -520,15 +520,13 @@ async def test_timeout_reconcile_fail_closed_perp_portfolio_and_api_v4(tmp_path:
                 )
             ).json()
             await client.post(f"/api/v1/bots/{cbot['id']}/start", headers=h)
-            t_timeout = (
-                await client.post(
-                    f"/api/v1/bots/{cbot['id']}/trigger-tick",
-                    json={"force_side": "buy", "force_qty": "0.02"},
-                    headers=h,
-                )
-            ).json()
-            assert t_timeout["executed"] is False
-            assert t_timeout["reason"] == "exchange_order_timeout:pending_reconcile"
+            from tests._admin_helpers import exec_bot_tick_direct
+
+            t_timeout = await exec_bot_tick_direct(
+                app, cbot["id"], force_side="buy", force_qty="0.02"
+            )
+            assert t_timeout.executed is False
+            assert t_timeout.reason == "exchange_order_timeout:pending_reconcile"
 
             acct_mid = (await client.get("/api/v1/billing/account", headers=h)).json()
             assert Decimal(acct_mid["frozen_balance"]) > Decimal("0")
@@ -545,15 +543,11 @@ async def test_timeout_reconcile_fail_closed_perp_portfolio_and_api_v4(tmp_path:
             hub._source_mode = "auto"
             hub.active_source = "simulated"
             hub._symbol_source["BTC/USDT"] = "simulated"
-            blocked = (
-                await client.post(
-                    f"/api/v1/bots/{cbot['id']}/trigger-tick",
-                    json={"force_side": "buy", "force_qty": "0.02"},
-                    headers=h,
-                )
-            ).json()
-            assert blocked["executed"] is False
-            assert blocked["reason"].startswith("fail_closed_market_data:")
+            blocked = await exec_bot_tick_direct(
+                app, cbot["id"], force_side="buy", force_qty="0.02"
+            )
+            assert blocked.executed is False
+            assert blocked.reason.startswith("fail_closed_market_data:")
 
             # 9. Stale AI regime snapshot triggers auto-refresh via TTL
             async with app.state.container.session_factory() as db:

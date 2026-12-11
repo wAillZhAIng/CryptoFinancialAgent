@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import time
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cryptoagent.core.config import Settings
@@ -117,6 +120,52 @@ class ExecutionEngine:
             lock = asyncio.Lock()
             self._bot_locks[bot_id] = lock
         return lock
+
+    @staticmethod
+    def _advisory_lock_key(bot_id: uuid.UUID) -> int:
+        digest = hashlib.blake2b(bot_id.bytes, digest_size=8).digest()
+        return int.from_bytes(digest, byteorder="big", signed=True)
+
+    @asynccontextmanager
+    async def _acquire_bot_cross_process_lock(
+        self, session: AsyncSession, bot_id: uuid.UUID
+    ) -> AsyncIterator[bool]:
+        """Serialize bot execution across tasks AND separate OS processes/containers."""
+        lock_name = f"bot_exec:{bot_id}"
+        lock_token = f"{self._worker_token}:{uuid.uuid4().hex}"
+        redis_acquired = False
+        async with self._get_bot_lock(bot_id):
+            bind = session.get_bind()
+            dialect_name = bind.dialect.name if bind is not None else ""
+            if self._rate_limiter is not None:
+                fail_closed = (
+                    self._settings.app_env.strip().lower() == "production"
+                    and dialect_name != "postgresql"
+                )
+                acquired, used_redis = await self._rate_limiter.acquire_distributed_lock(
+                    lock_name,
+                    lock_token,
+                    ttl_seconds=45,
+                    fail_closed=fail_closed,
+                )
+                if not acquired:
+                    yield False
+                    return
+                redis_acquired = used_redis
+
+            try:
+                if dialect_name == "postgresql":
+                    pg_ok = await session.scalar(
+                        text("SELECT pg_try_advisory_xact_lock(:k)"),
+                        {"k": self._advisory_lock_key(bot_id)},
+                    )
+                    if not pg_ok:
+                        yield False
+                        return
+                yield True
+            finally:
+                if redis_acquired and self._rate_limiter is not None:
+                    await self._rate_limiter.release_distributed_lock(lock_name, lock_token)
 
     def _resolve_adapter(
         self, bot: BotInstance, account: ExchangeAccount
@@ -499,7 +548,9 @@ class ExecutionEngine:
         force_side: str | None = None,
         force_qty: Decimal | None = None,
     ) -> TickResult:
-        async with self._get_bot_lock(bot_id):
+        async with self._acquire_bot_cross_process_lock(session, bot_id) as locked:
+            if not locked:
+                return TickResult(bot_id, False, "locked", "bot_execution_locked_concurrent")
             return await self._execute_bot_tick_unlocked(
                 session,
                 bot_id=bot_id,
@@ -604,12 +655,13 @@ class ExecutionEngine:
                     bot.params_json = eval_params
 
                 # Live/testnet bots evaluate strategy signals strictly on CLOSED bar rollover
+                last_order_bar = int(eval_params.get("_runtime_last_order_bar_time", 0) or 0)
                 if (
                     bot.mode in ("testnet", "live")
                     and not allow_sim_in_unit_test
                     and bot.strategy_name != "ping_pong_demo"
                     and latest_bar_time > 0
-                    and not is_new_bar
+                    and (not is_new_bar or latest_bar_time == last_order_bar)
                 ):
                     await session.commit()
                     return TickResult(bot.id, False, bot.state, "waiting_next_closed_candle")
@@ -860,6 +912,11 @@ class ExecutionEngine:
         estimated_hold = calculate_platform_fee(
             estimated_notional * _HOLD_SLIPPAGE_BUFFER, policy
         )
+
+        if closed_candles and force_side is None and bot.mode in ("testnet", "live"):
+            order_bar_params = dict(bot.params_json or {})
+            order_bar_params["_runtime_last_order_bar_time"] = closed_candles[-1].time
+            bot.params_json = order_bar_params
 
         client_order_id, broker_id = build_broker_client_order_id(
             account.exchange, self._settings.broker_ids
@@ -1246,22 +1303,29 @@ class ExecutionEngine:
         bot_id: uuid.UUID,
         ip_addr: str | None = None,
     ) -> BotInstance | None:
-        bot, _canceled = await self.cancel_bot_orders(
-            session, user=user, bot_id=bot_id, ip_addr=ip_addr, fallback_symbol_cancel=False
-        )
-        if bot is None:
-            return None
-        bot.state = "stopped"
-        await record_audit_log(
-            session,
-            user_id=user.id,
-            action="stop_bot",
-            resource=f"bot:{bot.id}",
-            ip_addr=ip_addr,
-        )
-        await session.commit()
-        await session.refresh(bot)
-        return bot
+        async with self._acquire_bot_cross_process_lock(session, bot_id) as locked:
+            if not locked:
+                return await session.scalar(
+                    select(BotInstance).where(
+                        BotInstance.id == bot_id, BotInstance.user_id == user.id
+                    )
+                )
+            bot, _canceled = await self.cancel_bot_orders(
+                session, user=user, bot_id=bot_id, ip_addr=ip_addr, fallback_symbol_cancel=False
+            )
+            if bot is None:
+                return None
+            bot.state = "stopped"
+            await record_audit_log(
+                session,
+                user_id=user.id,
+                action="stop_bot",
+                resource=f"bot:{bot.id}",
+                ip_addr=ip_addr,
+            )
+            await session.commit()
+            await session.refresh(bot)
+            return bot
 
     async def flatten_bot(
         self,
@@ -1272,44 +1336,55 @@ class ExecutionEngine:
         ip_addr: str | None = None,
     ) -> tuple[BotInstance | None, TickResult | None]:
         """Cancel bot orders, flatten its tracked open position via reduce-only, then stop."""
-        bot, _canceled = await self.cancel_bot_orders(
-            session, user=user, bot_id=bot_id, ip_addr=ip_addr, fallback_symbol_cancel=False
-        )
-        if bot is None:
-            return None, None
-        account = await session.scalar(
-            select(ExchangeAccount).where(ExchangeAccount.id == bot.exchange_account_id)
-        )
-        pos = (
-            await self.get_bot_position_qty(bot, account, session=session)
-            if account is not None
-            else Decimal("0")
-        )
-        tick_res: TickResult | None = None
-        if pos != 0:
-            bot.state = "reduce_only"
-            await session.flush()
-            close_side = "sell" if pos > 0 else "buy"
-            tick_res = await self.execute_bot_tick(
-                session, bot_id=bot.id, force_side=close_side, force_qty=abs(pos)
+        async with self._acquire_bot_cross_process_lock(session, bot_id) as locked:
+            if not locked:
+                existing = await session.scalar(
+                    select(BotInstance).where(
+                        BotInstance.id == bot_id, BotInstance.user_id == user.id
+                    )
+                )
+                return existing, TickResult(
+                    bot_id, False, existing.state if existing else "missing", "bot_execution_locked_concurrent"
+                )
+            bot, _canceled = await self.cancel_bot_orders(
+                session, user=user, bot_id=bot_id, ip_addr=ip_addr, fallback_symbol_cancel=False
             )
-        bot = await session.scalar(select(BotInstance).where(BotInstance.id == bot_id))
-        if bot is not None:
-            bot.state = "stopped"
-            await record_audit_log(
-                session,
-                user_id=user.id,
-                action="emergency_flatten",
-                resource=f"bot:{bot.id}",
-                ip_addr=ip_addr,
-                metadata={
-                    "flattened_qty": str(abs(pos)),
-                    "executed": bool(tick_res and tick_res.executed),
-                },
+            if bot is None:
+                return None, None
+            account = await session.scalar(
+                select(ExchangeAccount).where(ExchangeAccount.id == bot.exchange_account_id)
             )
-            await session.commit()
-            await session.refresh(bot)
-        return bot, tick_res
+            pos = (
+                await self.get_bot_position_qty(bot, account, session=session)
+                if account is not None
+                else Decimal("0")
+            )
+            tick_res: TickResult | None = None
+            if pos != 0:
+                bot.state = "reduce_only"
+                await session.flush()
+                close_side = "sell" if pos > 0 else "buy"
+                # Call unlocked tick directly while already holding cross-process lock (no deadlock)
+                tick_res = await self._execute_bot_tick_unlocked(
+                    session, bot_id=bot.id, force_side=close_side, force_qty=abs(pos)
+                )
+            bot = await session.scalar(select(BotInstance).where(BotInstance.id == bot_id))
+            if bot is not None:
+                bot.state = "stopped"
+                await record_audit_log(
+                    session,
+                    user_id=user.id,
+                    action="emergency_flatten",
+                    resource=f"bot:{bot.id}",
+                    ip_addr=ip_addr,
+                    metadata={
+                        "flattened_qty": str(abs(pos)),
+                        "executed": bool(tick_res and tick_res.executed),
+                    },
+                )
+                await session.commit()
+                await session.refresh(bot)
+            return bot, tick_res
 
     async def kill_bot(
         self,

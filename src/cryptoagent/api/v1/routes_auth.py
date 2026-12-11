@@ -338,22 +338,29 @@ async def twofa_enable(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     container: AppContainer = Depends(get_container),
-) -> dict[str, bool]:
+) -> dict[str, object]:
     ip = get_client_ip(request) or str(user.id)
     await container.rate_limiter.check(
         f"2fa_enable:{user.id}:{ip}", max_requests=10, window_seconds=300
     )
     try:
-        await enable_2fa(
+        tokens = await enable_2fa(
             db,
             user=user,
             code=body.code,
             vault=container.vault,
+            settings=container.settings,
             ip_addr=ip,
+            device_info=request.headers.get("user-agent"),
         )
     except AuthError as err:
         _raise_http(err)
-    return {"is_2fa_enabled": True}
+    return {
+        "is_2fa_enabled": True,
+        "access_token": tokens.access_token,
+        "refresh_token": tokens.refresh_token,
+        "token_type": tokens.token_type,
+    }
 
 
 @router.get("/admin/users", response_model=list[UserResponse])

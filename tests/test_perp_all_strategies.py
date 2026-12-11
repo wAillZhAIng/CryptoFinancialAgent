@@ -273,25 +273,17 @@ async def test_perp_execution_all_4_strategies_and_position_isolation(perp_env) 
         st = await client.post(f"/api/v1/bots/{bid}/start", headers=h)
         assert st.status_code == 200
 
-        # Open long via trigger-tick -> close via sell
-        buy_tick = await client.post(
-            f"/api/v1/bots/{bid}/trigger-tick",
-            json={"force_side": "buy", "force_qty": trade_qty},
-            headers=h,
-        )
-        assert buy_tick.status_code == 200 and buy_tick.json()["executed"] is True, buy_tick.json()
+        # Open long via engine directly -> close via sell (HTTP force_side is paper-only per C-04)
+        from tests._admin_helpers import exec_bot_tick_direct
+
+        buy_tick = await exec_bot_tick_direct(app, bid, force_side="buy", force_qty=trade_qty)
+        assert buy_tick.executed is True, buy_tick
 
         pos_open = await client.get(f"/api/v1/bots/{bid}/position", headers=h)
         assert Decimal(pos_open.json()["position_qty"]) == Decimal(trade_qty)
 
-        sell_tick = await client.post(
-            f"/api/v1/bots/{bid}/trigger-tick",
-            json={"force_side": "sell", "force_qty": trade_qty},
-            headers=h,
-        )
-        assert sell_tick.status_code == 200 and sell_tick.json()["executed"] is True, (
-            sell_tick.json()
-        )
+        sell_tick = await exec_bot_tick_direct(app, bid, force_side="sell", force_qty=trade_qty)
+        assert sell_tick.executed is True, sell_tick
 
         pos_closed = await client.get(f"/api/v1/bots/{bid}/position", headers=h)
         assert Decimal(pos_closed.json()["position_qty"]) == Decimal("0")

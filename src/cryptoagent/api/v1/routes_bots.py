@@ -755,6 +755,22 @@ async def trigger_tick(
             status_code=404, detail={"code": "bot_not_found", "message": "Not found"}
         )
 
+    if (
+        body is not None
+        and (body.force_side is not None or body.force_qty is not None)
+        and bot.mode != "paper"
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "manual_force_trade_only_paper",
+                "message": (
+                    "Manual force_side/force_qty triggers are restricted to paper mode; "
+                    "live/testnet bots follow automated strategy signals or /flatten."
+                ),
+            },
+        )
+
     result = await container.execution_engine.execute_bot_tick(
         db,
         bot_id=bot.id,
